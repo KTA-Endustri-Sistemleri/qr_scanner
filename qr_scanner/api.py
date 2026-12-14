@@ -1,5 +1,6 @@
 # qr_scanner/api.py
 import json
+from typing import Any
 
 import frappe
 from frappe import _
@@ -164,11 +165,61 @@ def _create_lock_log(qr_code: str, user: str, client_meta: dict, ip_addr: str | 
 	frappe.db.commit()
 
 	lock_info = _serialize_lock_info(lock_doc)
-	frappe.publish_realtime(
-		event="qr_lock_updated",
-		message={"user": user, "status": "locked", "lock_info": lock_info},
+	_publish_realtime_safe(
+		"qr_lock_updated",
+		{"user": user, "status": "locked", "lock_info": lock_info},
 	)
 	return lock_info
+
+
+_LOCK_LOG_FIELDS = [
+	"name",
+	"locked_user",
+	"status",
+	"locked_at",
+	"duplicate_type",
+	"duplicate_qr_code",
+	"original_scan_time",
+	"original_scanned_by",
+	"device_label",
+	"ip_address",
+	"unlocked_by",
+	"unlocked_at",
+]
+
+
+def _publish_realtime_safe(event: str, message: dict, user: str | None = None) -> None:
+	"""Publish a realtime event safely so transport errors never break committed writes."""
+	try:
+		if user is not None:
+			frappe.publish_realtime(event=event, message=message, user=user)
+		else:
+			frappe.publish_realtime(event=event, message=message)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), f"QR Scanner: realtime publish failed ({event})")
+
+
+def _enrich_user_names(rows: list[dict], user_fields: list[str] | tuple[str, ...]) -> list[dict]:
+	"""Batch-fetch User.full_name for user reference fields in a single query."""
+	if not rows:
+		return rows
+
+	user_ids = {row.get(field) for row in rows for field in user_fields if row.get(field)}
+	name_map: dict[str, str] = {}
+	if user_ids:
+		users = frappe.get_all(
+			"User",
+			filters={"name": ["in", list(user_ids)]},
+			fields=["name", "full_name"],
+		)
+		name_map = {u["name"]: (u.get("full_name") or u["name"]) for u in users}
+
+	for row in rows:
+		for field in user_fields:
+			uid = row.get(field)
+			row[f"{field}_full_name"] = name_map.get(uid, uid) if uid else None
+
+	return rows
 
 
 def _handle_duplicate(
@@ -219,38 +270,110 @@ def get_client_settings():
 
 
 @frappe.whitelist()
-def remote_unlock(target_user: str):
+def get_lock_status() -> dict:
+	"""Return the current session user's read-only active lock status."""
+	if not _has_any_role(SCANNER_ROLES):
+		frappe.throw(_("You do not have permission to check lock status."), frappe.PermissionError)
+
+	lock_info = _get_active_lock(frappe.session.user)
+	return {"locked": bool(lock_info), "lock_info": lock_info}
+
+
+@frappe.whitelist()
+def remote_unlock(target_user: str, lock_name: str | None = None) -> dict:
 	"""
-	Belirli bir hedefin (target_user) kilit ekranını ağ üzerinden uzaktan kaldırır.
+	Belirli bir hedefin (target_user) aktif kilit kayıtlarını uzaktan kaldırır.
 	Sadece 'QR Scanner Manager' veya 'System Manager' rolüne sahip olanlar yapabilir.
 	"""
-	user_roles = frappe.get_roles(frappe.session.user)
-	if "QR Scanner Manager" not in user_roles and "System Manager" not in user_roles:
+	if not _has_any_role(MANAGER_ROLES):
 		return {"ok": False, "msg": _("You do not have permission to unlock users.")}
 
-	# 1. DB'de hedef kullanıcının kilidini kaldır
-	frappe.db.set_value("User", target_user, "custom_qr_locked", 0, update_modified=False)
+	target_user = target_user.strip() if isinstance(target_user, str) else ""
+	if not target_user:
+		return {"ok": False, "msg": _("Target user is required.")}
 
-	# 2. WebSocket sinyali gönder. Sadece o kullanıcıya (user=target_user) gitsin.
-	frappe.publish_realtime(
-		event="qr_unlock_remote", message={"user": target_user, "status": "unlocked"}, user=target_user
+	if not frappe.db.exists("User", target_user):
+		return {"ok": False, "msg": _("Target user does not exist.")}
+
+	if lock_name is not None:
+		clean_lock_name = lock_name.strip() if isinstance(lock_name, str) else ""
+		if clean_lock_name:
+			lock_owner = frappe.db.get_value("QR Scan Lock Log", clean_lock_name, "locked_user")
+			if lock_owner is None:
+				return {"ok": False, "msg": _("Lock record not found.")}
+			if lock_owner != target_user:
+				return {"ok": False, "msg": _("Lock record does not belong to target user.")}
+
+	open_locks = frappe.get_all(
+		"QR Scan Lock Log",
+		filters={"locked_user": target_user, "status": "Locked"},
+		pluck="name",
+	)
+	if not open_locks:
+		return {"ok": False, "msg": _("No active lock found for this user.")}
+
+	unlock_time = now_datetime()
+	unlocked_by = frappe.session.user
+	for name in open_locks:
+		lock_doc = frappe.get_doc("QR Scan Lock Log", name)
+		lock_doc.status = "Unlocked"
+		lock_doc.unlocked_by = unlocked_by
+		lock_doc.unlocked_at = unlock_time
+		lock_doc.save(ignore_permissions=True)
+
+	frappe.db.commit()
+
+	_publish_realtime_safe(
+		"qr_unlock_remote",
+		{"user": target_user, "status": "unlocked"},
+		user=target_user,
+	)
+	_publish_realtime_safe(
+		"qr_lock_updated",
+		{"user": target_user, "status": "unlocked"},
 	)
 
 	return {"ok": True, "msg": _("Unlock signal sent.")}
 
 
 @frappe.whitelist()
-def get_locked_users():
+def get_locked_users() -> list[dict]:
 	"""
-	Sisteme giriş yapan ama ekranı kitli olan (custom_qr_locked=1) kullanıcıları döndürür.
-	Menü yöneticilerinin görebilmesi için Manager ve System Manager yetkisi kontrol edilir.
+	Aktif kilidi (status='Locked') olan kullanıcı kayıtlarını kullanıcı adlarıyla zenginleştirip döndürür.
 	"""
-	user_roles = frappe.get_roles(frappe.session.user)
-	if "QR Scanner Manager" not in user_roles and "System Manager" not in user_roles:
+	if not _has_any_role(MANAGER_ROLES):
 		return []
 
-	users = frappe.get_all("User", filters={"custom_qr_locked": 1}, fields=["name", "full_name"])
-	return users
+	rows = frappe.get_all(
+		"QR Scan Lock Log",
+		filters={"status": "Locked"},
+		fields=_LOCK_LOG_FIELDS[:10],
+		order_by="locked_at desc, creation desc",
+	)
+	return _enrich_user_names(rows, ["locked_user", "original_scanned_by"])
+
+
+@frappe.whitelist()
+def get_lock_history(limit: Any = 50) -> list[dict]:
+	"""Return recent QR Scan Lock Log entries enriched with user full names."""
+	if not _has_any_role(MANAGER_ROLES):
+		return []
+
+	try:
+		if isinstance(limit, bool):
+			safe_limit = 50
+		else:
+			safe_limit = max(1, min(int(limit), 200))
+	except (TypeError, ValueError):
+		safe_limit = 50
+
+	rows = frappe.get_all(
+		"QR Scan Lock Log",
+		fields=_LOCK_LOG_FIELDS,
+		order_by="locked_at desc, creation desc",
+		limit_page_length=safe_limit,
+	)
+	return _enrich_user_names(rows, ["locked_user", "unlocked_by", "original_scanned_by"])
 
 
 def _extract_client_ip():
