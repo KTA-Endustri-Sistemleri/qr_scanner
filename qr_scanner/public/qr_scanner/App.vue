@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, ref } from "vue";
+import { onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { useQrScannerStore } from "./stores/qrScanner";
 import InputRow from "./components/InputRow.vue";
 import QrOverlays from "./components/QrOverlays.vue";
@@ -18,9 +18,18 @@ function onEnter(code: string) {
 	store.submitCode(code, focusInputSoon);
 }
 
-function onUnlockSubmit(pw: string) {
-	store.unlock(pw, focusInputSoon);
+function onCheckLockStatus() {
+	store.checkLockStatus(true, focusInputSoon);
 }
+
+watch(
+	() => store.state.isLocked,
+	(locked, wasLocked) => {
+		if (wasLocked && !locked) {
+			focusInputSoon();
+		}
+	}
+);
 
 onMounted(async () => {
 	await store.init();
@@ -47,8 +56,8 @@ onBeforeUnmount(() => store.dispose());
 				/>
 
 				<div class="qr-help">
-					States are displayed as opaque overlays inside the card. On duplicate, a red
-					lock requires admin password.
+					States are displayed as opaque overlays inside the card. On duplicate, scanning
+					is locked until a manager unlocks it remotely.
 				</div>
 			</div>
 
@@ -62,10 +71,10 @@ onBeforeUnmount(() => store.dispose());
 		<LockDialog
 			ref="lockRef"
 			:show="store.state.isLocked"
-			:desc="store.state.lockDesc"
-			:error="store.state.lockError"
-			:busy="store.state.lockBusy"
-			@submit="onUnlockSubmit"
+			:lockInfo="store.state.lockInfo"
+			:checking="store.state.lockCheckBusy"
+			:checkNote="store.state.lockCheckNote"
+			@check-status="onCheckLockStatus"
 		/>
 	</div>
 </template>
