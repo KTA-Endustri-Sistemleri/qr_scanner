@@ -1,6 +1,6 @@
 {
  "charts": [],
- "content": "[{\"id\":\"VIXmNmka_8\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\">QR Scanner</span>\",\"col\":12}},{\"id\":\"lR0wc7jLAm\",\"type\":\"card\",\"data\":{\"card_name\":\"Shortcuts\",\"col\":3}},{\"id\":\"7EVPojr3UC\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\"><b>Settings</b></span>\",\"col\":12}},{\"id\":\"UMuFS2dwli\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"QR Scanner Settings\",\"col\":3}}]",
+ "content": "[{\"id\":\"VIXmNmka_8\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\">QR Scanner</span>\",\"col\":12}},{\"id\":\"lR0wc7jLAm\",\"type\":\"card\",\"data\":{\"card_name\":\"K\u0131sa Yollar\",\"col\":3}},{\"id\":\"7EVPojr3UC\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\"><b>Ayarlar</b></span>\",\"col\":12}},{\"id\":\"UMuFS2dwli\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"QR Scanner Settings\",\"col\":3}}]",
  "creation": "2025-10-24 14:58:41.378525",
  "custom_blocks": [],
  "docstatus": 0,
@@ -16,8 +16,8 @@
   {
    "hidden": 0,
    "is_query_report": 0,
-   "label": "Shortcuts",
-   "link_count": 2,
+   "label": "K\u0131sa Yollar",
+   "link_count": 4,
    "link_type": "DocType",
    "onboard": 0,
    "type": "Card Break"
@@ -41,8 +41,30 @@
    "link_type": "DocType",
    "onboard": 0,
    "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Kilitli Kullan\u0131c\u0131lar",
+   "link_count": 0,
+   "link_to": "qr_scanner_locked_users",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Kilit Ge\u00e7mi\u015fi (Lock Log)",
+   "link_count": 0,
+   "link_to": "QR Scan Lock Log",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
   }
  ],
+ "modified": "2026-12-14 14:56:31.787948",
+ "modified_by": "ufuk.karamalli@kta-endustri.com.tr",
  "module": "QR Scanner",
  "name": "QR Scanner",
  "number_cards": [],
