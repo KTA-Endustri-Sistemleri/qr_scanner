@@ -4,7 +4,17 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'CHANGELOG.md'
+      - 'README.md'
+      - 'README_TR.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - 'CHANGELOG.md'
+      - 'README.md'
+      - 'README_TR.md'
+      - 'docs/**'
 
 concurrency:
   # PR’larda numara var; push(main) için yoksa tekil anahtar kullanır.
@@ -15,22 +25,34 @@ jobs:
   tests:
     name: Server
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/kta-endustri-sistemleri/frappe-ci-base:v15
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
 
     services:
       redis-cache:
         image: redis:alpine
-        ports:
-          - 13000:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=2s
+          --health-retries=5
       redis-queue:
         image: redis:alpine
-        ports:
-          - 11000:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=2s
+          --health-retries=5
       mariadb:
         image: mariadb:10.6
         env:
           MYSQL_ROOT_PASSWORD: root
-        ports:
-          - 3306:3306
         options: >-
           --health-cmd="mariadb-admin ping -uroot -proot --silent"
           --health-interval=5s
@@ -39,84 +61,51 @@ jobs:
           --health-start-period=20s
 
     steps:
-      - name: Checkout
+      - name: Checkout qr_scanner
         uses: actions/checkout@v4
+        with:
+          set-safe-directory: 'true'
 
-      # (İsteğe bağlı) Test dosyası yoksa job fail etmesin
-      - name: Find tests (optional)
+      - name: Fix permissions
         run: |
-          echo "Finding tests (non-blocking)"
-          grep -rn "def test" || echo "No tests found"
+          chown -R frappe:frappe .
+          mkdir -p /github/home/.cache /home/frappe/.cache
+          chown -R frappe:frappe /github/home/.cache /home/frappe/.cache || true
+          sudo -H -u frappe git config --global --add safe.directory '*'
 
-      - name: Setup Python
-        uses: actions/setup-python@v4
-        with:
-          python-version: '3.11'
-
-      - name: Setup Node
-        uses: actions/setup-node@v3
-        with:
-          node-version: 18
-          check-latest: true
-
-      - name: Install Yarn
-        run: npm i -g yarn
-
-      - name: Cache pip
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/*requirements.txt', '**/pyproject.toml', '**/setup.py', '**/setup.cfg') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
-            ${{ runner.os }}-
-
-      - name: Get yarn cache directory path
-        id: yarn-cache-dir-path
-        run: echo "dir=$(yarn cache dir)" >> $GITHUB_OUTPUT
-
-      - name: Cache yarn
-        uses: actions/cache@v4
-        with:
-          path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
-          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-yarn-
-
-      - name: Install MariaDB Client
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mariadb-client
-
-      - name: Setup bench and DB
-        run: |
-          pip install frappe-bench
-          bench init --frappe-branch version-15 --skip-redis-config-generation --skip-assets --python "$(which python)" ~/frappe-bench
-          # DB hazır olana kadar bekle
-          for i in {1..30}; do
-            mariadb -h 127.0.0.1 -P 3306 -uroot -proot -e "SELECT 1" && break
-            echo "Waiting for MariaDB..."
-            sleep 2
-          done
-          mariadb -h 127.0.0.1 -P 3306 -uroot -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
-          mariadb -h 127.0.0.1 -P 3306 -uroot -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
-
-      - name: Install app to test site
-        working-directory: /home/runner/frappe-bench
+      - name: Setup Site & Install qr_scanner
+        working-directory: /home/frappe/frappe-bench
         env:
           CI: 'Yes'
         run: |
-          bench get-app qr_scanner $GITHUB_WORKSPACE
-          bench setup requirements --dev
-          ./env/bin/pip install --force-reinstall 'setuptools<81'
-          bench new-site --db-root-password root --admin-password admin test_site
-          bench --site test_site install-app qr_scanner
-          bench build
+          # MariaDB bağlantısı hazır olana kadar bekle
+          for i in {1..60}; do
+            mariadb -h mariadb -P 3306 -uroot -proot -e "SELECT 1" && break
+            echo "Waiting for MariaDB..."
+            sleep 2
+          done
+          mariadb -h mariadb -P 3306 -uroot -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
+          mariadb -h mariadb -P 3306 -uroot -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
+
+          sudo -H -u frappe bench get-app qr_scanner $GITHUB_WORKSPACE
+
+          sudo -H -u frappe bench set-config -g db_host mariadb
+          sudo -H -u frappe bench set-config -g redis_cache redis://redis-cache:6379
+          sudo -H -u frappe bench set-config -g redis_queue redis://redis-queue:6379
+          sudo -H -u frappe bench set-config -g redis_socketio redis://redis-cache:6379
+
+          sudo -H -u frappe bench new-site --db-root-password root --admin-password admin test_site \
+            --install-app qr_scanner
+
+          sudo -H -u frappe bench --site test_site set-config allow_tests true
+
+      - name: Build qr_scanner Frontend
+        working-directory: /home/frappe/frappe-bench
+        run: |
+          sudo -H -u frappe bench build --app qr_scanner --production
 
       - name: Run Tests
-        working-directory: /home/runner/frappe-bench
-        env:
-          TYPE: server
+        working-directory: /home/frappe/frappe-bench
         run: |
-          bench --site test_site set-config allow_tests true
-          bench --site test_site run-tests --app qr_scanner
+          export PATH=$PATH:/home/frappe/.local/bin
+          sudo -E -u frappe bench --site test_site run-tests --app qr_scanner
