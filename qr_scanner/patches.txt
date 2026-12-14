@@ -5,3 +5,4 @@
 [post_model_sync]
 qr_scanner.patches.drop_link_fields_if_exist
 qr_scanner.patches.add_unique_index_on_qr_code
+qr_scanner.patches.migrate_user_locks_to_lock_log

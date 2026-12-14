@@ -6,16 +6,17 @@ from frappe.modules.import_file import import_file_by_path
 
 def _reload_all():
 	# Not: reload_doc 'module' paramı app package adıdır (qr_scanner)
-	try:
-		frappe.reload_doc("qr_scanner", "page", "qr_scanner")
-	except Exception:
-		frappe.log_error("reload page qr_scanner failed", "qr_scanner")
-
-	# Single DocType
-	try:
-		frappe.reload_doc("qr_scanner", "doctype", "qr_scan_settings")
-	except Exception:
-		frappe.log_error("reload doctype qr_scan_settings failed", "qr_scanner")
+	targets = [
+		("page", "qr_scanner"),
+		("page", "qr_scanner_locked_users"),
+		("doctype", "qr_scan_settings"),
+		("doctype", "qr_scan_lock_log"),
+	]
+	for doctype, name in targets:
+		try:
+			frappe.reload_doc("qr_scanner", doctype, name)
+		except Exception:
+			frappe.log_error(f"reload {doctype} {name} failed", "qr_scanner")
 
 
 def _ensure_roles():
@@ -47,18 +48,27 @@ def _ensure_settings_defaults():
 			"autofocus_back": 1,
 			"silence_ms": 120,
 			"lock_on_duplicate": 1,
+			"consecutive_window_sec": 60,
 			# YENİ: UI Loading / Cooldown
 			"loading_enabled": 1,
 			"ui_cooldown_ms": 1000,
 		}
+		existing_fields = {
+			field: value
+			for field, value in frappe.db.sql(
+				"SELECT field, value FROM `tabSingles` WHERE doctype=%s",
+				("QR Scan Settings",),
+			)
+		}
 		dirty = False
 		for k, v in defaults.items():
-			if doc.get(k) in (None, ""):
+			if k not in existing_fields or existing_fields[k] in (None, ""):
 				doc.set(k, v)
 				dirty = True
 		if dirty:
 			doc.save(ignore_permissions=True)
 			frappe.db.commit()
+			frappe.cache().delete_value("qr_scanner:client_settings")
 	except Exception:
 		frappe.log_error("ensure settings defaults failed", "qr_scanner")
 
@@ -69,7 +79,7 @@ def _import_workspace_json():
 	Dosya yoksa sessizce geçer. Mevcut kaydı günceller.
 	"""
 	try:
-		path = frappe.get_app_path("qr_scanner", "qr_scanner", "workspace", "qr_scanner.json")
+		path = frappe.get_app_path("qr_scanner", "qr_scanner", "workspace", "qr_scanner", "qr_scanner.json")
 		if os.path.exists(path):
 			import_file_by_path(
 				path,
@@ -85,28 +95,9 @@ def _import_workspace_json():
 def after_install():
 	_reload_all()
 	_ensure_roles()  # istersen yorumlayabilirsin
-	_ensure_custom_fields()
 	_ensure_unique_index()
 	_ensure_settings_defaults()
 	_import_workspace_json()  # Workspace'i içe al
-
-
-def _ensure_custom_fields():
-	"""
-	Kilit ekranının durumunu tutmak için User tablosuna gizli bir alan ekler.
-	"""
-	frappe.custom.doctype.custom_field.custom_field.create_custom_field(
-		"User",
-		{
-			"fieldname": "custom_qr_locked",
-			"label": "QR Locked",
-			"fieldtype": "Check",
-			"default": "0",
-			"hidden": 1,  # Kullanıcı arayüzünde Desk'te gizle
-			"read_only": 1,  # Kullanıcının manuel değiştirmesini engelle
-			"insert_after": "role_profile_name",
-		},
-	)
 
 
 def _ensure_unique_index():
@@ -125,7 +116,6 @@ def _ensure_unique_index():
 def after_migrate():
 	_reload_all()
 	_ensure_roles()  # istersen yorumlayabilirsin
-	_ensure_custom_fields()
 	_ensure_unique_index()
 	_ensure_settings_defaults()
 	_import_workspace_json()  # migrate sonrası güncel workspace'i içe al
