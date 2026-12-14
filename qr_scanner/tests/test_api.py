@@ -5,6 +5,7 @@ from unittest.mock import patch
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 from frappe.model.document import Document
+from frappe.realtime import get_doctype_room
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_to_date, now_datetime
 
@@ -178,8 +179,12 @@ class TestQRScannerScanAndLock(FrappeTestCase):
 
 		lock_events = [c for c in mock_rt.call_args_list if c.kwargs.get("event") == "qr_lock_updated"]
 		self.assertEqual(len(lock_events), 1)
-		self.assertEqual(lock_events[0].kwargs.get("message", {}).get("user"), self.scanner_user)
-		self.assertEqual(lock_events[0].kwargs.get("message", {}).get("status"), "locked")
+		self.assertEqual(lock_events[0].kwargs.get("room"), get_doctype_room("QR Scan Lock Log"))
+		self.assertIsNone(lock_events[0].kwargs.get("user"))
+		self.assertEqual(
+			lock_events[0].kwargs.get("message"), {"user": self.scanner_user, "status": "locked"}
+		)
+		self.assertNotIn("lock_info", lock_events[0].kwargs.get("message", {}))
 
 		lock_info = res2.get("lock_info")
 		self.assertIsInstance(lock_info, dict)
@@ -703,6 +708,10 @@ class TestQRScannerUnlockAndAudit(FrappeTestCase):
 			self.assertEqual(get_locked_users(), [])
 			self.assertEqual(get_lock_history(), [])
 
+		self.assertIsInstance(api_module._ACTIVE_LOCK_LOG_FIELDS, tuple)
+		self.assertNotIn("unlocked_by", api_module._ACTIVE_LOCK_LOG_FIELDS)
+		self.assertNotIn("unlocked_at", api_module._ACTIVE_LOCK_LOG_FIELDS)
+
 		frappe.set_user(self.manager_user)
 		locked_rows = get_locked_users()
 		test_locked = {r["name"]: r for r in locked_rows if r.get("locked_user") in self.test_users}
@@ -717,6 +726,8 @@ class TestQRScannerUnlockAndAudit(FrappeTestCase):
 		self.assertEqual(row_1.get("duplicate_qr_code"), code_1)
 		self.assertEqual(row_1.get("device_label"), "Bay-A")
 		self.assertTrue(bool(row_1.get("locked_at")))
+		self.assertNotIn("unlocked_by", row_1)
+		self.assertNotIn("unlocked_at", row_1)
 
 		row_legacy = test_locked[legacy_name]
 		self.assertEqual(row_legacy.get("locked_user_full_name"), "Unlock Two")
@@ -847,13 +858,17 @@ class TestQRScannerUnlockAndAudit(FrappeTestCase):
 		updated_events = [c for c in mock_rt.call_args_list if c.kwargs.get("event") == "qr_lock_updated"]
 		self.assertEqual(len(remote_events), 1)
 		self.assertEqual(remote_events[0].kwargs.get("user"), self.scanner_user)
+		self.assertIsNone(remote_events[0].kwargs.get("room"))
 		self.assertEqual(
 			remote_events[0].kwargs.get("message"), {"user": self.scanner_user, "status": "unlocked"}
 		)
 		self.assertEqual(len(updated_events), 1)
+		self.assertEqual(updated_events[0].kwargs.get("room"), get_doctype_room("QR Scan Lock Log"))
+		self.assertIsNone(updated_events[0].kwargs.get("user"))
 		self.assertEqual(
 			updated_events[0].kwargs.get("message"), {"user": self.scanner_user, "status": "unlocked"}
 		)
+		self.assertNotIn("lock_info", updated_events[0].kwargs.get("message", {}))
 
 		# Scanner user is now unlocked and can scan again
 		frappe.set_user(self.scanner_user)
@@ -916,3 +931,79 @@ class TestQRScannerUnlockAndAudit(FrappeTestCase):
 		self.assertEqual(post_commit_events, ["qr_unlock_remote", "qr_lock_updated"])
 		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", lock_a, "status"), "Unlocked")
 		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", lock_a, "unlocked_by"), self.manager_user)
+
+	def test_remote_unlock_uses_for_update_and_skips_already_unlocked_rows(self):
+		frappe.set_user("Administrator")
+		lock_1 = self._insert_lock_log(
+			locked_user=self.scanner_user,
+			status="Locked",
+			duplicate_type="Legacy",
+		)
+		lock_2 = self._insert_lock_log(
+			locked_user=self.scanner_user,
+			status="Locked",
+			duplicate_type="Legacy",
+		)
+
+		frappe.set_user(self.manager_user)
+		orig_get_values = frappe.db.get_values
+		orig_get_doc = frappe.get_doc
+		get_doc_for_update_calls: list[tuple[str, bool | None]] = []
+
+		def wrapped_get_doc(*args, **kwargs):
+			doc = orig_get_doc(*args, **kwargs)
+			if len(args) >= 2 and args[0] == "QR Scan Lock Log":
+				get_doc_for_update_calls.append((args[1], kwargs.get("for_update")))
+				if args[1] == lock_1:
+					# Simulate concurrent transaction having already unlocked lock_1
+					doc.status = "Unlocked"
+					doc.unlocked_by = "Administrator"
+			return doc
+
+		with (
+			patch.object(frappe.db, "get_values", wraps=orig_get_values) as mock_get_values,
+			patch("frappe.get_doc", side_effect=wrapped_get_doc),
+			patch("frappe.publish_realtime", wraps=frappe.publish_realtime) as mock_rt,
+		):
+			res_partial = remote_unlock(self.scanner_user)
+
+		self.assertTrue(res_partial.get("ok"))
+		lock_queries = [
+			c
+			for c in mock_get_values.call_args_list
+			if ((c.args and c.args[0] == "QR Scan Lock Log") or c.kwargs.get("doctype") == "QR Scan Lock Log")
+			and c.kwargs.get("filters") == {"locked_user": self.scanner_user, "status": "Locked"}
+			and c.kwargs.get("pluck") is True
+			and c.kwargs.get("for_update") is True
+		]
+		self.assertEqual(len(lock_queries), 1)
+		self.assertIn((lock_1, True), get_doc_for_update_calls)
+		self.assertIn((lock_2, True), get_doc_for_update_calls)
+		self.assertTrue(all(fu is True for _, fu in get_doc_for_update_calls))
+		self.assertEqual(
+			{c.kwargs.get("event") for c in mock_rt.call_args_list if not c.kwargs.get("after_commit")},
+			{"qr_unlock_remote", "qr_lock_updated"},
+		)
+
+		# lock_1 was skipped because its status was not Locked; lock_2 was unlocked
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", lock_1, "status"), "Locked")
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", lock_2, "status"), "Unlocked")
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", lock_2, "unlocked_by"), self.manager_user)
+
+		# Now if the remaining lock_1 row also flips status != Locked before save, remote_unlock returns ok=False
+		# and emits no realtime events
+		def wrapped_get_doc_all_unlocked(*args, **kwargs):
+			doc = orig_get_doc(*args, **kwargs)
+			if len(args) >= 2 and args[0] == "QR Scan Lock Log" and args[1] == lock_1:
+				doc.status = "Unlocked"
+			return doc
+
+		with (
+			patch("frappe.get_doc", side_effect=wrapped_get_doc_all_unlocked),
+			patch("frappe.publish_realtime", wraps=frappe.publish_realtime) as mock_rt_none,
+		):
+			res_none = remote_unlock(self.scanner_user)
+
+		self.assertFalse(res_none.get("ok"))
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", lock_1, "status"), "Locked")
+		self.assertEqual(mock_rt_none.call_count, 0)

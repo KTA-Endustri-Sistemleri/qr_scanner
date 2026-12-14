@@ -116,7 +116,7 @@ const fetchLockedUsers = async () => {
 };
 
 const fetchHistory = async () => {
-	if (!hasLoadedHistory.value) {
+	if (!hasLoadedHistory.value && !historyError.value) {
 		isHistoryLoading.value = true;
 	}
 	try {
@@ -190,6 +190,7 @@ const unlockRecord = async (record: LockedUserRecord) => {
 				message: res?.message?.msg || "Kilit kaldırılamadı.",
 				indicator: "red",
 			});
+			await fetchLockedUsers();
 		}
 	} catch (err) {
 		frappe.show_alert({ message: "Kilit kaldırılırken bir hata oluştu.", indicator: "red" });
@@ -228,6 +229,14 @@ const refreshCurrentView = () => {
 	}
 };
 
+const LOCK_LOG_DOCTYPE = "QR Scan Lock Log";
+
+const subscribeLockLogRoom = () => {
+	if (frappe?.realtime?.socket) {
+		frappe.realtime.doctype_subscribe?.(LOCK_LOG_DOCTYPE);
+	}
+};
+
 const onLockUpdated = () => {
 	fetchLockedUsers();
 	if (activeTab.value === "history" || hasLoadedHistory.value) {
@@ -244,7 +253,11 @@ const onKeydown = (ev: KeyboardEvent) => {
 onMounted(() => {
 	fetchLockedUsers();
 	pollInterval = setInterval(refreshCurrentView, 5000);
-	frappe?.realtime?.on?.("qr_lock_updated", onLockUpdated);
+	if (frappe?.realtime?.socket) {
+		subscribeLockLogRoom();
+		frappe.realtime.on?.("connect", subscribeLockLogRoom);
+		frappe.realtime.on?.("qr_lock_updated", onLockUpdated);
+	}
 	window.addEventListener("keydown", onKeydown);
 });
 
@@ -253,6 +266,10 @@ onUnmounted(() => {
 		clearInterval(pollInterval);
 		pollInterval = null;
 	}
+	if (frappe?.realtime?.socket) {
+		frappe.realtime.doctype_unsubscribe?.(LOCK_LOG_DOCTYPE);
+	}
+	frappe?.realtime?.off?.("connect", subscribeLockLogRoom);
 	frappe?.realtime?.off?.("qr_lock_updated", onLockUpdated);
 	window.removeEventListener("keydown", onKeydown);
 });
