@@ -1,4 +1,7 @@
+from unittest.mock import patch
+
 import frappe
+from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 from frappe.tests.utils import FrappeTestCase
 
 from qr_scanner.api import create_scan, get_locked_users, remote_unlock, verify_unlock_password
@@ -108,3 +111,91 @@ class TestQRScannerAPI(FrappeTestCase):
 
 		# Ensure the target user is actively unlocked
 		self.assertEqual(frappe.db.get_value("User", self.test_user, "custom_qr_locked"), 0)
+
+
+class TestLegacyLockMigration(FrappeTestCase):
+	def setUp(self):
+		frappe.set_user("Administrator")
+		self.test_user = "test_legacy_lock_mig@example.com"
+
+		if not frappe.db.has_column("User", "custom_qr_locked"):
+			create_custom_field(
+				"User",
+				{
+					"fieldname": "custom_qr_locked",
+					"label": "QR Locked",
+					"fieldtype": "Check",
+					"default": "0",
+					"hidden": 1,
+					"read_only": 1,
+					"insert_after": "role_profile_name",
+				},
+			)
+
+		if not frappe.db.exists("User", self.test_user):
+			frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": self.test_user,
+					"first_name": "Test",
+					"last_name": "Legacy Lock",
+					"send_welcome_email": 0,
+				}
+			).insert(ignore_permissions=True)
+
+		frappe.db.delete("QR Scan Lock Log", {"locked_user": self.test_user})
+		frappe.db.set_value("User", self.test_user, "custom_qr_locked", 0, update_modified=False)
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.delete("QR Scan Lock Log", {"locked_user": self.test_user})
+		if frappe.db.exists("User", self.test_user):
+			frappe.delete_doc("User", self.test_user, force=True, ignore_permissions=True)
+
+	def test_migrates_locked_user_and_resets_flag(self):
+		from qr_scanner.patches.migrate_user_locks_to_lock_log import execute
+
+		frappe.db.set_value("User", self.test_user, "custom_qr_locked", 1, update_modified=False)
+		execute()
+
+		logs = frappe.get_all(
+			"QR Scan Lock Log",
+			filters={"locked_user": self.test_user},
+			fields=["name", "status", "duplicate_type", "duplicate_qr_code", "locked_at"],
+		)
+		self.assertEqual(len(logs), 1)
+		self.assertEqual(logs[0]["status"], "Locked")
+		self.assertEqual(logs[0]["duplicate_type"], "Legacy")
+		self.assertIsNone(logs[0]["duplicate_qr_code"])
+		self.assertTrue(bool(logs[0]["locked_at"]))
+		self.assertEqual(frappe.db.get_value("User", self.test_user, "custom_qr_locked"), 0)
+
+	def test_idempotent_and_skips_existing_open_lock(self):
+		from qr_scanner.patches.migrate_user_locks_to_lock_log import execute
+
+		frappe.db.set_value("User", self.test_user, "custom_qr_locked", 1, update_modified=False)
+		execute()
+		execute()
+
+		# Also verify when custom_qr_locked is 1 while an open Locked log already exists
+		frappe.db.set_value("User", self.test_user, "custom_qr_locked", 1, update_modified=False)
+		execute()
+
+		logs = frappe.get_all(
+			"QR Scan Lock Log",
+			filters={"locked_user": self.test_user, "status": "Locked"},
+			fields=["name"],
+		)
+		self.assertEqual(len(logs), 1)
+		self.assertEqual(frappe.db.get_value("User", self.test_user, "custom_qr_locked"), 0)
+
+	def test_noop_when_column_missing(self):
+		from qr_scanner.patches.migrate_user_locks_to_lock_log import execute
+
+		frappe.db.set_value("User", self.test_user, "custom_qr_locked", 1, update_modified=False)
+		with patch.object(frappe.db, "has_column", return_value=False) as mock_has_column:
+			execute()
+
+		mock_has_column.assert_called_with("User", "custom_qr_locked")
+		logs = frappe.get_all("QR Scan Lock Log", filters={"locked_user": self.test_user})
+		self.assertEqual(len(logs), 0)
