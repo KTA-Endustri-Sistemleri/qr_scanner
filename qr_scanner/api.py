@@ -1,10 +1,205 @@
 # qr_scanner/api.py
-import hmac
 import json
 
 import frappe
 from frappe import _
-from frappe.utils.password import get_decrypted_password
+from frappe.utils import get_datetime, now_datetime
+
+SCANNER_ROLES = {"QR Scanner User", "QR Scanner Manager", "System Manager"}
+MANAGER_ROLES = {"QR Scanner Manager", "System Manager"}
+
+_DEFAULT_CLIENT_SETTINGS = {
+	"success_toast_ms": 1500,
+	"beep_enabled": 1,
+	"vibrate_enabled": 1,
+	"debounce_ms": 800,
+	"autofocus_back": 1,
+	"silence_ms": 120,
+	"lock_on_duplicate": 1,
+	"consecutive_window_sec": 60,
+	# UI Loading / Cooldown
+	"loading_enabled": 1,
+	"ui_cooldown_ms": 1000,
+}
+
+
+def _has_any_role(roles: set[str] | list[str] | tuple[str, ...], user: str | None = None) -> bool:
+	"""Return True if user (default current session user) holds any role in `roles`."""
+	user_roles = set(frappe.get_roles(user or frappe.session.user))
+	return bool(user_roles & set(roles))
+
+
+def _get_settings() -> dict:
+	"""Load QR Scan Settings via cache with safe defaults fallback."""
+	settings = dict(_DEFAULT_CLIENT_SETTINGS)
+	try:
+		from qr_scanner.qr_scanner.doctype.qr_scan_settings.qr_scan_settings import (
+			get_cached_settings,
+		)
+
+		data = get_cached_settings() or {}
+		if isinstance(data, dict):
+			for key in settings:
+				if key in data and data.get(key) is not None:
+					settings[key] = data.get(key)
+	except Exception:
+		pass
+	return settings
+
+
+def _serialize_lock_info(row) -> dict | None:
+	"""Serialize a QR Scan Lock Log row or Document into the client lock_info payload."""
+	if not row:
+		return None
+	orig_user = row.get("original_scanned_by")
+	full_name = row.get("original_scanned_by_full_name")
+	if full_name is None and orig_user:
+		full_name = frappe.db.get_value("User", orig_user, "full_name") or orig_user
+	locked_at = row.get("locked_at")
+	orig_time = row.get("original_scan_time")
+	return {
+		"name": row.get("name"),
+		"locked_user": row.get("locked_user"),
+		"locked_at": str(locked_at) if locked_at else None,
+		"duplicate_type": row.get("duplicate_type"),
+		"duplicate_qr_code": row.get("duplicate_qr_code"),
+		"original_scan_time": str(orig_time) if orig_time else None,
+		"original_scanned_by": orig_user,
+		"original_scanned_by_full_name": full_name,
+	}
+
+
+def _get_active_lock(user: str) -> dict | None:
+	"""Return the latest active (status='Locked') QR Scan Lock Log entry for `user`, or None."""
+	if not user:
+		return None
+	rows = frappe.get_all(
+		"QR Scan Lock Log",
+		filters={"locked_user": user, "status": "Locked"},
+		fields=[
+			"name",
+			"locked_user",
+			"locked_at",
+			"duplicate_type",
+			"duplicate_qr_code",
+			"original_scan_time",
+			"original_scanned_by",
+		],
+		order_by="locked_at desc, creation desc",
+		limit=1,
+	)
+	if not rows:
+		return None
+	return _serialize_lock_info(rows[0])
+
+
+def _classify_duplicate(qr_code: str, current_user: str, window_sec: int) -> dict:
+	"""Classify a duplicate QR scan as 'Consecutive' or 'Historical' per spec 5.3."""
+	orig = frappe.db.get_value(
+		"QR Scan Record",
+		{"qr_code": qr_code},
+		["name", "scanned_by", "scan_time", "creation"],
+		as_dict=True,
+	)
+	if not orig:
+		return {
+			"duplicate_type": "Historical",
+			"duplicate_qr_code": None,
+			"original_scan_time": None,
+			"original_scanned_by": None,
+		}
+
+	original_scanned_by = orig.get("scanned_by")
+	raw_orig_time = orig.get("scan_time") or orig.get("creation")
+	original_scan_time = get_datetime(raw_orig_time) if raw_orig_time else None
+
+	latest_rows = frappe.get_all(
+		"QR Scan Record",
+		filters={"scanned_by": current_user},
+		fields=["name", "creation", "scan_time"],
+		order_by="creation desc",
+		limit=1,
+	)
+	latest_name = latest_rows[0]["name"] if latest_rows else None
+
+	is_consecutive = False
+	if original_scanned_by == current_user and latest_name == orig.get("name"):
+		if window_sec <= 0:
+			is_consecutive = True
+		elif original_scan_time is not None:
+			elapsed = (now_datetime() - original_scan_time).total_seconds()
+			if 0 <= elapsed <= window_sec:
+				is_consecutive = True
+
+	return {
+		"duplicate_type": "Consecutive" if is_consecutive else "Historical",
+		"duplicate_qr_code": orig.get("name"),
+		"original_scan_time": original_scan_time,
+		"original_scanned_by": original_scanned_by,
+	}
+
+
+def _create_lock_log(qr_code: str, user: str, client_meta: dict, ip_addr: str | None) -> dict:
+	"""Classify duplicate scan, insert a Locked QR Scan Lock Log, commit, and publish realtime update."""
+	settings = _get_settings()
+	raw_window = settings.get("consecutive_window_sec")
+	window_sec = int(raw_window) if raw_window is not None else 60
+
+	classification = _classify_duplicate(qr_code, user, window_sec)
+	lock_doc = frappe.get_doc(
+		{
+			"doctype": "QR Scan Lock Log",
+			"locked_user": user,
+			"status": "Locked",
+			"locked_at": now_datetime(),
+			"duplicate_type": classification["duplicate_type"],
+			"duplicate_qr_code": classification["duplicate_qr_code"],
+			"original_scan_time": classification["original_scan_time"],
+			"original_scanned_by": classification["original_scanned_by"],
+			"device_label": (client_meta or {}).get("device_label"),
+			"ip_address": ip_addr,
+		}
+	)
+	lock_doc.insert(ignore_permissions=True)
+	frappe.db.commit()
+
+	lock_info = _serialize_lock_info(lock_doc)
+	frappe.publish_realtime(
+		event="qr_lock_updated",
+		message={"user": user, "status": "locked", "lock_info": lock_info},
+	)
+	return lock_info
+
+
+def _handle_duplicate(
+	qr_code: str,
+	user: str,
+	client_meta: dict,
+	ip_addr: str | None,
+	msg: str | None = None,
+) -> dict:
+	"""Enforce lock_on_duplicate setting and return standardized duplicate response."""
+	settings = _get_settings()
+	raw_lock = settings.get("lock_on_duplicate")
+	lock_on_duplicate = int(raw_lock) if raw_lock is not None else 1
+
+	if not lock_on_duplicate:
+		res = {"ok": True, "created": False, "reason": "duplicate", "locked": False}
+		if msg:
+			res["msg"] = msg
+		return res
+
+	lock_info = _create_lock_log(qr_code, user, client_meta, ip_addr)
+	res = {
+		"ok": True,
+		"created": False,
+		"reason": "duplicate",
+		"locked": True,
+		"lock_info": lock_info,
+	}
+	if msg:
+		res["msg"] = msg
+	return res
 
 
 @frappe.whitelist()
@@ -13,59 +208,14 @@ def get_client_settings():
 	İstemciye güvenli ayarları döner (parola ASLA dönmez).
 	QR Scan Settings'ten okumaya çalışır; import/okuma hatasında defaults verir.
 	"""
-	# Güvenli defaults
-	defaults = {
-		"success_toast_ms": 1500,
-		"beep_enabled": 1,
-		"vibrate_enabled": 1,
-		"debounce_ms": 800,
-		"autofocus_back": 1,
-		"silence_ms": 120,
-		"lock_on_duplicate": 1,
-		# UI Loading / Cooldown
-		"loading_enabled": 1,
-		"ui_cooldown_ms": 1000,
-	}
-
+	settings = _get_settings()
 	try:
-		# DocType helper'ı import et (hata alırsa defaults'a düşeceğiz)
-		from qr_scanner.qr_scanner.doctype.qr_scan_settings.qr_scan_settings import get_cached_settings
-
-		data = get_cached_settings() or {}
-		# Beklenmeyen tipler için defansif merge
-		if not isinstance(data, dict):
-			return defaults
-		# defaults üzerinde gelenleri uygula (bilinmeyen anahtarları görmezden gel)
-		for k in defaults.keys():
-			if k in data and data.get(k) is not None:
-				defaults[k] = data.get(k)
-
-		# Server-side lock flag'ini client'a gönder (önbelleğe yakalanmaması için doğrudan DB okur)
-		locked = frappe.db.get_value("User", frappe.session.user, "custom_qr_locked")
-		defaults["server_locked"] = bool(locked)
-
-		return defaults
+		active_lock = _get_active_lock(frappe.session.user)
 	except Exception:
-		# Buraya düşüyorsa ya import yolu hatalıdır ya da DocType henüz migrate edilmemiştir
-		locked_fallback = frappe.db.get_value("User", frappe.session.user, "custom_qr_locked", ignore=True)
-		defaults["server_locked"] = bool(locked_fallback)
-		return defaults
-
-
-def _get_settings_password():
-	"""Parolayı 'QR Scan Settings' Password alanından getir; yoksa site_config fallback."""
-	try:
-		pwd = get_decrypted_password(
-			"QR Scan Settings", "QR Scan Settings", "unlock_password", raise_exception=False
-		)
-		if pwd:
-			return str(pwd)
-	except Exception:
-		pass
-	try:
-		return str((frappe.conf or {}).get("qr_scanner_unlock_password") or "")
-	except Exception:
-		return ""
+		active_lock = None
+	settings["server_locked"] = bool(active_lock)
+	settings["lock_info"] = active_lock
+	return settings
 
 
 @frappe.whitelist()
@@ -101,25 +251,6 @@ def get_locked_users():
 
 	users = frappe.get_all("User", filters={"custom_qr_locked": 1}, fields=["name", "full_name"])
 	return users
-
-
-@frappe.whitelist()
-def verify_unlock_password(password: str):
-	"""Kilit parolasını doğrular (DocType + site_config fallback) ve kilidi kaldırır."""
-	try:
-		expected = _get_settings_password()
-		if not expected:
-			return {"ok": False, "reason": "not_configured"}
-		ok = hmac.compare_digest(str(password or ""), expected)
-
-		if ok:
-			# Doğruysa server'daki kilidi kaldır (sessizce)
-			frappe.db.set_value("User", frappe.session.user, "custom_qr_locked", 0, update_modified=False)
-
-		return {"ok": bool(ok)}
-	except Exception:
-		frappe.log_error("verify_unlock_password failed", "qr_scanner")
-		return {"ok": False}
 
 
 def _extract_client_ip():
@@ -160,7 +291,7 @@ def create_scan(
 	qr_code: str,
 	scanned_via: str = "USB Scanner",
 	device_id: str | None = None,
-	client_meta: str | None = None,
+	client_meta: str | dict | None = None,
 ):
 	"""
 	QR Scan Record oluşturur ve istemci/cihaz metadatalarını doldurur.
@@ -182,6 +313,9 @@ def create_scan(
 	      "client_user_agent": "Mozilla/5.0 ..."
 	  }
 	"""
+	if not _has_any_role(SCANNER_ROLES):
+		frappe.throw(_("You do not have permission to scan QR codes."), frappe.PermissionError)
+
 	qr_code = (qr_code or "").strip()
 	if not qr_code:
 		frappe.throw(_("Empty QR code"))
@@ -205,23 +339,22 @@ def create_scan(
 		client_meta = {}
 
 	# Lock kısa devre: Sunucu zaten kilitliyse taramayı toptan reddet.
-	is_locked = frappe.db.get_value("User", frappe.session.user, "custom_qr_locked")
-	if is_locked:
+	active_lock = _get_active_lock(frappe.session.user)
+	if active_lock:
 		return {
 			"ok": False,
 			"created": False,
 			"reason": "already_locked",
 			"msg": _("A duplicate was previously scanned. Please unlock first."),
+			"lock_info": active_lock,
 		}
-
-	# Duplicate kısa devre
-	if frappe.db.exists("QR Scan Record", {"qr_code": qr_code}):
-		# Sunucuda kilidi aktif et (Sessizce: update_modified=False cache patlatmaz)
-		frappe.db.set_value("User", frappe.session.user, "custom_qr_locked", 1, update_modified=False)
-		return {"ok": True, "created": False, "reason": "duplicate"}
 
 	# Sunucuda IP yakala
 	ip_addr = _extract_client_ip()
+
+	# Duplicate kısa devre
+	if frappe.db.exists("QR Scan Record", {"qr_code": qr_code}):
+		return _handle_duplicate(qr_code, frappe.session.user, client_meta, ip_addr)
 
 	# tip güvenliği (int)
 	def _ival(v):
@@ -260,18 +393,17 @@ def create_scan(
 		frappe.db.commit()
 		return {"ok": True, "created": True, "name": doc.name}
 
-	# Yeni UNIQUE SQL hatası yakalama noktası
-	except frappe.UniqueValidationError:
-		if frappe.db.is_transaction_active():
-			frappe.db.rollback()
-		# Sunucuda tekrar kilidi aktif et
-		frappe.db.set_value("User", frappe.session.user, "custom_qr_locked", 1, update_modified=False)
-		return {
-			"ok": True,
-			"created": False,
-			"reason": "duplicate",
-			"msg": "Race Condition Engellendi, Aynı kayıttı.",
-		}
+	# Eşzamanlı race condition (UNIQUE / PRIMARY ihlali) yakalama noktası
+	except (frappe.UniqueValidationError, frappe.DuplicateEntryError):
+		frappe.db.rollback()
+		frappe.clear_messages()
+		return _handle_duplicate(
+			qr_code,
+			frappe.session.user,
+			client_meta,
+			ip_addr,
+			msg="Race Condition Engellendi, Aynı kayıttı.",
+		)
 
 	except Exception as e:
 		frappe.log_error(frappe.get_traceback(), "QR Scanner: create_scan failed")
