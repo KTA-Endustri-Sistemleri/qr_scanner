@@ -9,7 +9,14 @@ from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_to_date, now_datetime
 
 import qr_scanner.api as api_module
-from qr_scanner.api import create_scan, get_client_settings
+from qr_scanner.api import (
+	create_scan,
+	get_client_settings,
+	get_lock_history,
+	get_lock_status,
+	get_locked_users,
+	remote_unlock,
+)
 
 
 class TestQRScannerScanAndLock(FrappeTestCase):
@@ -464,3 +471,448 @@ class TestLegacyLockMigration(FrappeTestCase):
 		mock_has_column.assert_called_with("User", "custom_qr_locked")
 		logs = frappe.get_all("QR Scan Lock Log", filters={"locked_user": self.test_user})
 		self.assertEqual(len(logs), 0)
+
+
+class TestQRScannerUnlockAndAudit(FrappeTestCase):
+	def _ensure_role(self, role_name: str):
+		if not frappe.db.exists("Role", role_name):
+			frappe.get_doc({"doctype": "Role", "role_name": role_name, "desk_access": 1}).insert(
+				ignore_permissions=True
+			)
+
+	def _ensure_test_user(self, email: str, first_name: str, last_name: str, roles: list[str]):
+		if frappe.db.exists("User", email):
+			doc = frappe.get_doc("User", email)
+		else:
+			doc = frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": email,
+					"first_name": first_name,
+					"last_name": last_name,
+					"send_welcome_email": 0,
+					"user_type": "System User",
+				}
+			)
+			doc.insert(ignore_permissions=True)
+
+		doc.set("roles", [{"role": r} for r in roles])
+		doc.save(ignore_permissions=True)
+		return email
+
+	def _new_qr_code(self) -> str:
+		code = f"U{uuid.uuid4().hex}".upper()
+		self.assertEqual(len(code), 33)
+		self.created_qr_codes.append(code)
+		return code
+
+	def _insert_lock_log(
+		self,
+		locked_user: str,
+		status: str = "Locked",
+		duplicate_type: str = "Consecutive",
+		duplicate_qr_code: str | None = None,
+		original_scanned_by: str | None = None,
+		original_scan_time=None,
+		locked_at=None,
+		unlocked_by: str | None = None,
+		unlocked_at=None,
+		device_label: str | None = None,
+	) -> str:
+		doc = frappe.get_doc(
+			{
+				"doctype": "QR Scan Lock Log",
+				"locked_user": locked_user,
+				"status": status,
+				"locked_at": locked_at or now_datetime(),
+				"duplicate_type": duplicate_type,
+				"duplicate_qr_code": duplicate_qr_code,
+				"original_scan_time": original_scan_time,
+				"original_scanned_by": original_scanned_by,
+				"unlocked_by": unlocked_by,
+				"unlocked_at": unlocked_at,
+				"device_label": device_label,
+			}
+		)
+		doc.insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.created_lock_logs.append(doc.name)
+		return doc.name
+
+	def setUp(self):
+		frappe.set_user("Administrator")
+		self._ensure_role("QR Scanner User")
+		self._ensure_role("QR Scanner Manager")
+
+		self.created_qr_codes: list[str] = []
+		self.created_lock_logs: list[str] = []
+		self.scanner_user = "test_qr_unlock_u1@example.com"
+		self.scanner_user_2 = "test_qr_unlock_u2@example.com"
+		self.manager_user = "test_qr_unlock_mgr@example.com"
+		self.unprivileged_user = "test_qr_unlock_unpriv@example.com"
+		self.test_users = [
+			self.scanner_user,
+			self.scanner_user_2,
+			self.manager_user,
+			self.unprivileged_user,
+		]
+
+		self._ensure_test_user(self.scanner_user, "Unlock", "One", ["QR Scanner User"])
+		self._ensure_test_user(self.scanner_user_2, "Unlock", "Two", ["QR Scanner User"])
+		self._ensure_test_user(self.manager_user, "Unlock", "Manager", ["QR Scanner Manager"])
+		self._ensure_test_user(self.unprivileged_user, "Unlock", "Unpriv", [])
+
+		if not frappe.db.exists("QR Scan Settings", "QR Scan Settings"):
+			frappe.get_doc(
+				{
+					"doctype": "QR Scan Settings",
+					"lock_on_duplicate": 1,
+					"consecutive_window_sec": 60,
+				}
+			).insert(ignore_permissions=True)
+
+		settings = frappe.get_single("QR Scan Settings")
+		self._orig_lock_on_duplicate = settings.lock_on_duplicate
+		self._orig_consecutive_window_sec = settings.consecutive_window_sec
+		settings.lock_on_duplicate = 1
+		settings.consecutive_window_sec = 60
+		settings.save(ignore_permissions=True)
+
+		for user in self.test_users:
+			frappe.db.delete("QR Scan Lock Log", {"locked_user": user})
+		frappe.db.commit()
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		if self.created_lock_logs:
+			frappe.db.delete("QR Scan Lock Log", {"name": ["in", self.created_lock_logs]})
+		for user in self.test_users:
+			frappe.db.delete("QR Scan Lock Log", {"locked_user": user})
+		if self.created_qr_codes:
+			frappe.db.delete("QR Scan Lock Log", {"duplicate_qr_code": ["in", self.created_qr_codes]})
+			frappe.db.delete("QR Scan Record", {"qr_code": ["in", self.created_qr_codes]})
+
+		if frappe.db.exists("QR Scan Settings", "QR Scan Settings"):
+			settings = frappe.get_single("QR Scan Settings")
+			settings.lock_on_duplicate = self._orig_lock_on_duplicate
+			settings.consecutive_window_sec = self._orig_consecutive_window_sec
+			settings.save(ignore_permissions=True)
+
+		for user in self.test_users:
+			if frappe.db.exists("User", user):
+				frappe.delete_doc("User", user, force=True, ignore_permissions=True)
+		frappe.db.commit()
+
+	def test_get_lock_status_readonly(self):
+		frappe.set_user(self.unprivileged_user)
+		with self.assertRaises(frappe.PermissionError):
+			get_lock_status()
+
+		frappe.set_user("Guest")
+		with self.assertRaises(frappe.PermissionError):
+			get_lock_status()
+
+		frappe.set_user(self.scanner_user)
+		res_unlocked = get_lock_status()
+		self.assertEqual(res_unlocked, {"locked": False, "lock_info": None})
+
+		# Locking another user must not report scanner_user as locked
+		frappe.set_user(self.scanner_user_2)
+		code_other = self._new_qr_code()
+		self.assertTrue(create_scan(code_other).get("created"))
+		self.assertTrue(create_scan(code_other).get("locked"))
+
+		frappe.set_user(self.scanner_user)
+		self.assertEqual(get_lock_status(), {"locked": False, "lock_info": None})
+
+		# Lock scanner_user via duplicate scan and verify read-only status
+		code = self._new_qr_code()
+		self.assertTrue(create_scan(code).get("created"))
+		dup_res = create_scan(code)
+		self.assertTrue(dup_res.get("locked"))
+		lock_name = dup_res["lock_info"]["name"]
+
+		before_row = frappe.db.get_value(
+			"QR Scan Lock Log",
+			lock_name,
+			["status", "modified", "unlocked_by", "unlocked_at"],
+			as_dict=True,
+		)
+		before_count = frappe.db.count("QR Scan Lock Log", {"locked_user": self.scanner_user})
+
+		res_locked = get_lock_status()
+		res_locked_2 = get_lock_status()
+
+		self.assertEqual(res_locked, res_locked_2)
+		self.assertIs(res_locked.get("locked"), True)
+		info = res_locked.get("lock_info") or {}
+		self.assertEqual(info.get("name"), lock_name)
+		self.assertEqual(info.get("locked_user"), self.scanner_user)
+		self.assertEqual(info.get("duplicate_type"), "Consecutive")
+		self.assertEqual(info.get("duplicate_qr_code"), code)
+		self.assertEqual(info.get("original_scanned_by"), self.scanner_user)
+		self.assertEqual(info.get("original_scanned_by_full_name"), "Unlock One")
+		self.assertTrue(bool(info.get("locked_at")))
+		self.assertTrue(bool(info.get("original_scan_time")))
+
+		after_row = frappe.db.get_value(
+			"QR Scan Lock Log",
+			lock_name,
+			["status", "modified", "unlocked_by", "unlocked_at"],
+			as_dict=True,
+		)
+		after_count = frappe.db.count("QR Scan Lock Log", {"locked_user": self.scanner_user})
+		self.assertEqual(before_count, after_count)
+		self.assertEqual(before_row, after_row)
+
+	def test_get_locked_users_and_history_permissions_and_enrichment(self):
+		frappe.set_user(self.scanner_user)
+		code_1 = self._new_qr_code()
+		self.assertTrue(create_scan(code_1).get("created"))
+		dup_1 = create_scan(code_1, client_meta=json.dumps({"device_label": "Bay-A"}))
+		lock_1_name = dup_1["lock_info"]["name"]
+
+		# Create an already-unlocked Historical entry and an active Legacy lock for scanner_user_2
+		frappe.set_user("Administrator")
+		code_hist = self._new_qr_code()
+		frappe.set_user(self.manager_user)
+		self.assertTrue(create_scan(code_hist).get("created"))
+		frappe.set_user("Administrator")
+		unlocked_name = self._insert_lock_log(
+			locked_user=self.scanner_user_2,
+			status="Unlocked",
+			duplicate_type="Historical",
+			duplicate_qr_code=code_hist,
+			original_scanned_by=self.manager_user,
+			original_scan_time=add_to_date(now_datetime(), minutes=-10),
+			locked_at=add_to_date(now_datetime(), minutes=-5),
+			unlocked_by=self.manager_user,
+			unlocked_at=add_to_date(now_datetime(), minutes=-4),
+		)
+		legacy_name = self._insert_lock_log(
+			locked_user=self.scanner_user_2,
+			status="Locked",
+			duplicate_type="Legacy",
+			duplicate_qr_code=None,
+			original_scanned_by=None,
+			locked_at=add_to_date(now_datetime(), minutes=-2),
+		)
+
+		for non_mgr in (self.scanner_user, self.unprivileged_user, "Guest"):
+			frappe.set_user(non_mgr)
+			self.assertEqual(get_locked_users(), [])
+			self.assertEqual(get_lock_history(), [])
+
+		frappe.set_user(self.manager_user)
+		locked_rows = get_locked_users()
+		test_locked = {r["name"]: r for r in locked_rows if r.get("locked_user") in self.test_users}
+		self.assertEqual(set(test_locked.keys()), {lock_1_name, legacy_name})
+
+		row_1 = test_locked[lock_1_name]
+		self.assertEqual(row_1.get("locked_user"), self.scanner_user)
+		self.assertEqual(row_1.get("locked_user_full_name"), "Unlock One")
+		self.assertEqual(row_1.get("original_scanned_by"), self.scanner_user)
+		self.assertEqual(row_1.get("original_scanned_by_full_name"), "Unlock One")
+		self.assertEqual(row_1.get("duplicate_type"), "Consecutive")
+		self.assertEqual(row_1.get("duplicate_qr_code"), code_1)
+		self.assertEqual(row_1.get("device_label"), "Bay-A")
+		self.assertTrue(bool(row_1.get("locked_at")))
+
+		row_legacy = test_locked[legacy_name]
+		self.assertEqual(row_legacy.get("locked_user_full_name"), "Unlock Two")
+		self.assertIsNone(row_legacy.get("original_scanned_by_full_name"))
+		self.assertEqual(row_legacy.get("duplicate_type"), "Legacy")
+		self.assertIsNone(row_legacy.get("duplicate_qr_code"))
+
+		with patch("frappe.get_all", wraps=frappe.get_all) as mock_get_all:
+			history_rows = get_lock_history()
+		user_queries = [c for c in mock_get_all.call_args_list if c.args[0] == "User"]
+		self.assertEqual(len(user_queries), 1)
+		test_history = {r["name"]: r for r in history_rows if r.get("locked_user") in self.test_users}
+		self.assertEqual(set(test_history.keys()), {lock_1_name, legacy_name, unlocked_name})
+
+		hist_unlocked = test_history[unlocked_name]
+		self.assertEqual(hist_unlocked.get("status"), "Unlocked")
+		self.assertEqual(hist_unlocked.get("locked_user_full_name"), "Unlock Two")
+		self.assertEqual(hist_unlocked.get("original_scanned_by_full_name"), "Unlock Manager")
+		self.assertEqual(hist_unlocked.get("unlocked_by"), self.manager_user)
+		self.assertEqual(hist_unlocked.get("unlocked_by_full_name"), "Unlock Manager")
+		self.assertEqual(hist_unlocked.get("duplicate_type"), "Historical")
+		self.assertEqual(hist_unlocked.get("duplicate_qr_code"), code_hist)
+		self.assertTrue(bool(hist_unlocked.get("locked_at")))
+		self.assertTrue(bool(hist_unlocked.get("unlocked_at")))
+
+		hist_active = test_history[lock_1_name]
+		self.assertEqual(hist_active.get("status"), "Locked")
+		self.assertIsNone(hist_active.get("unlocked_by_full_name"))
+		self.assertIsNone(hist_active.get("unlocked_at"))
+
+	def test_get_lock_history_limit_clamping(self):
+		frappe.set_user("Administrator")
+		for idx in range(3):
+			self._insert_lock_log(
+				locked_user=self.scanner_user,
+				status="Unlocked" if idx < 2 else "Locked",
+				duplicate_type="Legacy",
+				locked_at=add_to_date(now_datetime(), minutes=-(10 - idx)),
+			)
+
+		frappe.set_user(self.manager_user)
+		self.assertEqual(len(get_lock_history(0)), 1)
+		self.assertEqual(len(get_lock_history(-5)), 1)
+		self.assertEqual(len(get_lock_history(2)), 2)
+
+		with patch("frappe.get_all", wraps=frappe.get_all) as mock_get_all:
+			res_huge = get_lock_history(9999)
+			self.assertGreaterEqual(len(res_huge), 3)
+			lock_log_calls = [c for c in mock_get_all.call_args_list if c.args[0] == "QR Scan Lock Log"]
+			self.assertEqual(len(lock_log_calls), 1)
+			self.assertEqual(lock_log_calls[0].kwargs.get("limit_page_length"), 200)
+
+			mock_get_all.reset_mock()
+			res_bad = get_lock_history("abc")
+			self.assertGreaterEqual(len(res_bad), 3)
+			lock_log_calls = [c for c in mock_get_all.call_args_list if c.args[0] == "QR Scan Lock Log"]
+			self.assertEqual(lock_log_calls[0].kwargs.get("limit_page_length"), 50)
+
+			mock_get_all.reset_mock()
+			res_none = get_lock_history(None)
+			self.assertGreaterEqual(len(res_none), 3)
+			lock_log_calls = [c for c in mock_get_all.call_args_list if c.args[0] == "QR Scan Lock Log"]
+			self.assertEqual(lock_log_calls[0].kwargs.get("limit_page_length"), 50)
+
+	def test_remote_unlock_closes_all_open_locks_and_permits_manager_self_unlock(self):
+		frappe.set_user(self.scanner_user)
+		code_1 = self._new_qr_code()
+		self.assertTrue(create_scan(code_1).get("created"))
+		dup_res = create_scan(code_1)
+		open_lock_1 = dup_res["lock_info"]["name"]
+
+		# Create a second open lock row + an already-unlocked historical row for the same user
+		frappe.set_user("Administrator")
+		open_lock_2 = self._insert_lock_log(
+			locked_user=self.scanner_user,
+			status="Locked",
+			duplicate_type="Legacy",
+			locked_at=add_to_date(now_datetime(), seconds=-5),
+		)
+		old_unlocked_at = add_to_date(now_datetime(), hours=-1)
+		old_unlocked = self._insert_lock_log(
+			locked_user=self.scanner_user,
+			status="Unlocked",
+			duplicate_type="Legacy",
+			locked_at=add_to_date(now_datetime(), hours=-2),
+			unlocked_by="Administrator",
+			unlocked_at=old_unlocked_at,
+		)
+
+		for non_mgr in (self.scanner_user, self.unprivileged_user, "Guest"):
+			frappe.set_user(non_mgr)
+			res_denied = remote_unlock(self.scanner_user)
+			self.assertFalse(res_denied.get("ok"))
+
+		# Both open locks must still be Locked
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", open_lock_1, "status"), "Locked")
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", open_lock_2, "status"), "Locked")
+
+		# Manager unlocks scanner_user (even with lock_name passed, all open locks for target_user close)
+		frappe.set_user(self.manager_user)
+		with patch("frappe.publish_realtime", wraps=frappe.publish_realtime) as mock_rt:
+			res_ok = remote_unlock(self.scanner_user, lock_name=open_lock_1)
+
+		self.assertTrue(res_ok.get("ok"))
+
+		for lock_name in (open_lock_1, open_lock_2):
+			row = frappe.db.get_value(
+				"QR Scan Lock Log",
+				lock_name,
+				["status", "unlocked_by", "unlocked_at"],
+				as_dict=True,
+			)
+			self.assertEqual(row.status, "Unlocked")
+			self.assertEqual(row.unlocked_by, self.manager_user)
+			self.assertTrue(bool(row.unlocked_at))
+
+		# Already-unlocked historical row must remain untouched
+		old_row = frappe.db.get_value(
+			"QR Scan Lock Log",
+			old_unlocked,
+			["status", "unlocked_by"],
+			as_dict=True,
+		)
+		self.assertEqual(old_row.status, "Unlocked")
+		self.assertEqual(old_row.unlocked_by, "Administrator")
+
+		remote_events = [c for c in mock_rt.call_args_list if c.kwargs.get("event") == "qr_unlock_remote"]
+		updated_events = [c for c in mock_rt.call_args_list if c.kwargs.get("event") == "qr_lock_updated"]
+		self.assertEqual(len(remote_events), 1)
+		self.assertEqual(remote_events[0].kwargs.get("user"), self.scanner_user)
+		self.assertEqual(
+			remote_events[0].kwargs.get("message"), {"user": self.scanner_user, "status": "unlocked"}
+		)
+		self.assertEqual(len(updated_events), 1)
+		self.assertEqual(
+			updated_events[0].kwargs.get("message"), {"user": self.scanner_user, "status": "unlocked"}
+		)
+
+		# Scanner user is now unlocked and can scan again
+		frappe.set_user(self.scanner_user)
+		self.assertEqual(get_lock_status(), {"locked": False, "lock_info": None})
+		self.assertTrue(create_scan(self._new_qr_code()).get("created"))
+
+		# Manager can unlock themselves
+		frappe.set_user(self.manager_user)
+		mgr_code = self._new_qr_code()
+		self.assertTrue(create_scan(mgr_code).get("created"))
+		mgr_dup = create_scan(mgr_code)
+		self.assertTrue(mgr_dup.get("locked"))
+		mgr_lock_name = mgr_dup["lock_info"]["name"]
+
+		res_self = remote_unlock(self.manager_user)
+		self.assertTrue(res_self.get("ok"))
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", mgr_lock_name, "status"), "Unlocked")
+		self.assertEqual(
+			frappe.db.get_value("QR Scan Lock Log", mgr_lock_name, "unlocked_by"), self.manager_user
+		)
+		self.assertEqual(get_lock_status(), {"locked": False, "lock_info": None})
+
+		# Unlocking an already-unlocked user returns ok=False
+		res_already = remote_unlock(self.scanner_user)
+		self.assertFalse(res_already.get("ok"))
+
+	def test_remote_unlock_validates_inputs_and_survives_realtime_error(self):
+		frappe.set_user(self.scanner_user)
+		code_a = self._new_qr_code()
+		self.assertTrue(create_scan(code_a).get("created"))
+		lock_a = create_scan(code_a)["lock_info"]["name"]
+
+		frappe.set_user(self.scanner_user_2)
+		code_b = self._new_qr_code()
+		self.assertTrue(create_scan(code_b).get("created"))
+		lock_b = create_scan(code_b)["lock_info"]["name"]
+
+		frappe.set_user(self.manager_user)
+		self.assertFalse(remote_unlock("").get("ok"))
+		self.assertFalse(remote_unlock("missing_qr_user@example.com").get("ok"))
+
+		# Mismatched lock_name belonging to another user must fail without unlocking either user
+		res_mismatch = remote_unlock(self.scanner_user, lock_name=lock_b)
+		self.assertFalse(res_mismatch.get("ok"))
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", lock_a, "status"), "Locked")
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", lock_b, "status"), "Locked")
+
+		# Post-commit realtime failure must not prevent second event or turn committed unlock into an error
+		def fail_post_commit_realtime(*args, **kwargs):
+			if not kwargs.get("after_commit"):
+				raise RuntimeError("redis down")
+
+		with patch("frappe.publish_realtime", side_effect=fail_post_commit_realtime) as mock_rt:
+			res_rt_err = remote_unlock(self.scanner_user)
+
+		self.assertTrue(res_rt_err.get("ok"))
+		post_commit_events = [
+			c.kwargs.get("event") for c in mock_rt.call_args_list if not c.kwargs.get("after_commit")
+		]
+		self.assertEqual(post_commit_events, ["qr_unlock_remote", "qr_lock_updated"])
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", lock_a, "status"), "Unlocked")
+		self.assertEqual(frappe.db.get_value("QR Scan Lock Log", lock_a, "unlocked_by"), self.manager_user)
