@@ -34,6 +34,8 @@ const historyRecords = ref<LockHistoryRecord[]>([]);
 const isLoading = ref(true);
 const isHistoryLoading = ref(false);
 const hasLoadedHistory = ref(false);
+const lockedError = ref<string | null>(null);
+const historyError = ref<string | null>(null);
 const isUnlocking = ref<Record<string, boolean>>({});
 const pendingConfirmRecord = ref<LockedUserRecord | null>(null);
 
@@ -76,13 +78,25 @@ function formatOriginalScan(record: LockedUserRecord): string {
 	return `${timeStr} — ${userStr}`;
 }
 
+function extractErrorMessage(err: any, fallback: string): string {
+	const msg = err?.message;
+	if (typeof msg === "string" && msg.trim() && msg.trim() !== "Invalid response") {
+		return msg.trim();
+	}
+	return fallback;
+}
+
 const fetchLockedUsers = async () => {
 	try {
 		const res = await frappe.call({
 			method: "qr_scanner.api.get_locked_users",
 		});
-		const rows: LockedUserRecord[] = Array.isArray(res?.message) ? res.message : [];
+		if (!Array.isArray(res?.message)) {
+			throw new Error("Invalid response");
+		}
+		const rows: LockedUserRecord[] = res.message;
 		lockedUsers.value = rows;
+		lockedError.value = null;
 
 		if (pendingConfirmRecord.value) {
 			const stillActive = rows.find((r) => r.name === pendingConfirmRecord.value?.name);
@@ -92,6 +106,10 @@ const fetchLockedUsers = async () => {
 		}
 	} catch (err) {
 		console.error("Failed to fetch locked users", err);
+		lockedError.value = extractErrorMessage(
+			err,
+			"Kilitli kullanıcılar alınamadı. Bağlantınızı veya oturumunuzu kontrol edin."
+		);
 	} finally {
 		isLoading.value = false;
 	}
@@ -106,13 +124,35 @@ const fetchHistory = async () => {
 			method: "qr_scanner.api.get_lock_history",
 			args: { limit: 50 },
 		});
-		historyRecords.value = Array.isArray(res?.message) ? res.message : [];
+		if (!Array.isArray(res?.message)) {
+			throw new Error("Invalid response");
+		}
+		historyRecords.value = res.message;
 		hasLoadedHistory.value = true;
+		historyError.value = null;
 	} catch (err) {
 		console.error("Failed to fetch lock history", err);
+		historyError.value = extractErrorMessage(
+			err,
+			"Kilit geçmişi alınamadı. Bağlantınızı veya oturumunuzu kontrol edin."
+		);
 	} finally {
 		isHistoryLoading.value = false;
 	}
+};
+
+const retryLockedUsers = async () => {
+	if (lockedUsers.value.length === 0) {
+		isLoading.value = true;
+	}
+	await fetchLockedUsers();
+};
+
+const retryHistory = async () => {
+	if (historyRecords.value.length === 0) {
+		isHistoryLoading.value = true;
+	}
+	await fetchHistory();
 };
 
 const switchTab = (tab: DashboardTab) => {
@@ -251,6 +291,14 @@ onUnmounted(() => {
 		<div v-if="activeTab === 'active'">
 			<div v-if="isLoading" class="loading-state">Kilitli kullanıcılar yükleniyor...</div>
 
+			<div v-else-if="lockedError && lockedUsers.length === 0" class="error-state" role="alert">
+				<div class="error-title">Kilitli kullanıcılar yüklenemedi</div>
+				<div class="error-subtitle">{{ lockedError }}</div>
+				<button type="button" class="btn btn-secondary btn-sm retry-btn" @click="retryLockedUsers">
+					Tekrar Dene
+				</button>
+			</div>
+
 			<div v-else-if="lockedUsers.length === 0" class="empty-state">
 				<svg
 					width="48"
@@ -270,7 +318,14 @@ onUnmounted(() => {
 				<div class="empty-subtitle">Saha operasyonu kesintisiz devam ediyor.</div>
 			</div>
 
-			<div v-else class="card-list">
+			<template v-else>
+				<div v-if="lockedError" class="refresh-warning-banner" role="alert">
+					<span>Son yenileme başarısız oldu: {{ lockedError }}</span>
+					<button type="button" class="btn-link-retry" @click="retryLockedUsers">
+						Tekrar Dene
+					</button>
+				</div>
+				<div class="card-list">
 				<div v-for="record in lockedUsers" :key="record.name" class="lock-card">
 					<div class="card-header-row">
 						<div class="user-identity">
@@ -347,19 +402,35 @@ onUnmounted(() => {
 						</button>
 					</div>
 				</div>
-			</div>
+				</div>
+			</template>
 		</div>
 
 		<!-- History Tab -->
 		<div v-else>
 			<div v-if="isHistoryLoading" class="loading-state">Kilit geçmişi yükleniyor...</div>
 
+			<div v-else-if="historyError && historyRecords.length === 0" class="error-state" role="alert">
+				<div class="error-title">Kilit geçmişi yüklenemedi</div>
+				<div class="error-subtitle">{{ historyError }}</div>
+				<button type="button" class="btn btn-secondary btn-sm retry-btn" @click="retryHistory">
+					Tekrar Dene
+				</button>
+			</div>
+
 			<div v-else-if="historyRecords.length === 0" class="empty-state">
 				<div class="empty-title">Henüz kilit geçmişi kaydı bulunmuyor.</div>
 				<div class="empty-subtitle">Oluşan kilit ve kilit açma işlemleri burada listelenir.</div>
 			</div>
 
-			<div v-else class="card-list">
+			<template v-else>
+				<div v-if="historyError" class="refresh-warning-banner" role="alert">
+					<span>Son yenileme başarısız oldu: {{ historyError }}</span>
+					<button type="button" class="btn-link-retry" @click="retryHistory">
+						Tekrar Dene
+					</button>
+				</div>
+				<div class="card-list">
 				<div v-for="item in historyRecords" :key="item.name" class="lock-card history-card">
 					<div class="card-header-row">
 						<div class="user-identity">
@@ -412,7 +483,8 @@ onUnmounted(() => {
 						</span>
 					</div>
 				</div>
-			</div>
+				</div>
+			</template>
 		</div>
 
 		<!-- Historical Confirmation Modal -->
@@ -582,6 +654,56 @@ onUnmounted(() => {
 	font-size: 0.9rem;
 	color: var(--text-light);
 	margin-top: 4px;
+}
+
+.error-state {
+	text-align: center;
+	padding: 40px 20px;
+	background: #fef2f2;
+	border: 1px solid #fecaca;
+	border-radius: 10px;
+	color: #991b1b;
+}
+
+.error-title {
+	font-size: 1.05rem;
+	font-weight: 700;
+}
+
+.error-subtitle {
+	font-size: 0.9rem;
+	margin-top: 6px;
+	color: #7f1d1d;
+}
+
+.retry-btn {
+	margin-top: 14px;
+	font-weight: 600;
+}
+
+.refresh-warning-banner {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	flex-wrap: wrap;
+	padding: 10px 14px;
+	margin-bottom: 12px;
+	background: #fffbeb;
+	border: 1px solid #fde68a;
+	border-radius: 8px;
+	color: #92400e;
+	font-size: 13px;
+}
+
+.btn-link-retry {
+	background: none;
+	border: none;
+	padding: 0;
+	color: #92400e;
+	font-weight: 700;
+	text-decoration: underline;
+	cursor: pointer;
 }
 
 .card-list {
