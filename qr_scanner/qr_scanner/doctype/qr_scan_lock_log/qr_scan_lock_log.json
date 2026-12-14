@@ -1,0 +1,115 @@
+{
+  "doctype": "DocType",
+  "name": "QR Scan Lock Log",
+  "module": "QR Scanner",
+  "custom": 0,
+  "istable": 0,
+  "editable_grid": 0,
+  "quick_entry": 0,
+  "read_only": 0,
+  "allow_rename": 0,
+  "track_changes": 0,
+  "autoname": "format:QRLOCK-{YYYY}-{#####}",
+  "sort_field": "locked_at",
+  "sort_order": "DESC",
+
+  "fields": [
+    {
+      "fieldname": "locked_user",
+      "fieldtype": "Link",
+      "options": "User",
+      "label": "Locked User",
+      "reqd": 1,
+      "in_list_view": 1,
+      "in_standard_filter": 1,
+      "index": 1,
+      "read_only": 1
+    },
+    {
+      "fieldname": "status",
+      "fieldtype": "Select",
+      "options": "Locked\nUnlocked",
+      "label": "Status",
+      "default": "Locked",
+      "reqd": 1,
+      "in_list_view": 1,
+      "in_standard_filter": 1,
+      "index": 1,
+      "read_only": 1
+    },
+    {
+      "fieldname": "locked_at",
+      "fieldtype": "Datetime",
+      "label": "Locked At",
+      "default": "Now",
+      "reqd": 1,
+      "in_list_view": 1,
+      "read_only": 1
+    },
+    {
+      "fieldname": "duplicate_type",
+      "fieldtype": "Select",
+      "options": "Consecutive\nHistorical\nLegacy",
+      "label": "Duplicate Type",
+      "reqd": 1,
+      "in_list_view": 1,
+      "in_standard_filter": 1,
+      "read_only": 1
+    },
+    {
+      "fieldname": "duplicate_qr_code",
+      "fieldtype": "Link",
+      "options": "QR Scan Record",
+      "label": "Duplicate QR Code",
+      "in_list_view": 1,
+      "in_standard_filter": 1,
+      "read_only": 1
+    },
+    {
+      "fieldname": "original_scan_time",
+      "fieldtype": "Datetime",
+      "label": "Original Scan Time",
+      "read_only": 1
+    },
+    {
+      "fieldname": "original_scanned_by",
+      "fieldtype": "Link",
+      "options": "User",
+      "label": "Original Scanned By",
+      "read_only": 1
+    },
+    {
+      "fieldname": "device_label",
+      "fieldtype": "Data",
+      "label": "Device Label",
+      "read_only": 1
+    },
+    {
+      "fieldname": "ip_address",
+      "fieldtype": "Data",
+      "label": "IP Address",
+      "read_only": 1
+    },
+    {
+      "fieldname": "unlocked_by",
+      "fieldtype": "Link",
+      "options": "User",
+      "label": "Unlocked By",
+      "in_list_view": 1,
+      "in_standard_filter": 1,
+      "read_only": 1
+    },
+    {
+      "fieldname": "unlocked_at",
+      "fieldtype": "Datetime",
+      "label": "Unlocked At",
+      "in_list_view": 1,
+      "read_only": 1
+    }
+  ],
+
+  "permissions": [
+    { "role": "System Manager",     "read": 1, "write": 0, "create": 0, "delete": 1 },
+    { "role": "QR Scanner Manager", "read": 1, "write": 0, "create": 0, "delete": 0 }
+  ]
+}
