@@ -2,6 +2,55 @@
 
 <!-- version list -->
 
+## v1.4.0 (2026-12-14)
+
+### Bug Fixes
+
+- Scope qr_lock_updated realtime room and harden lock/ui edges
+  ([`8bcab8c`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/8bcab8c847034613b52d13ca5d8aba4117eae8fc))
+
+- Show explicit error and retry states in manager lock dashboard
+  ([`30523c7`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/30523c7ce98e3eb64316febe11f29ce24cbe3b1d))
+
+### Chores
+
+- Remove obsolete memory-bank directory
+  ([`f0abbf6`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/f0abbf6d4a4d880b13f5db1688c3ec2a84ed30a2))
+
+### Continuous Integration
+
+- Align GitHub Actions workflows with erpnextkta CI base image
+  ([`3c931da`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/3c931da4a0cdf232f7518a9d009e91832b798376))
+
+- Configure python-semantic-release for automated versioning and tags
+  ([`77b2975`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/77b29751283a00dd7f3557b74f43f91334ff61e9))
+
+### Documentation
+
+- Add remote unlock and lock audit log spec and implementation plan
+  ([`83f8de0`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/83f8de035ed35b2a5044e971c241d7f6f2d8d4f3))
+
+### Features
+
+- Add duplicate context, confirmation, and audit history tab to manager dashboard
+  ([`39c0170`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/39c0170126a6dd3aff65b5ff62e71613720602df))
+
+- Add legacy lock migration patch and update install hooks
+  ([`6ef856d`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/6ef856d286b0934ead9ccb7db26afaaf60a169ab))
+
+- Add lock status, history, and audit-logged remote_unlock endpoints
+  ([`e68e83f`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/e68e83f3822b53739fea465a9c27ea8b192f9fdd))
+
+- Add QR Scan Lock Log doctype and consecutive window setting
+  ([`a16c55c`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/a16c55cbaea7babe4154b120142a56a7232f8977))
+
+- Convert operator LockDialog to read-only waiting screen with polling fallback
+  ([`bedaaba`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/bedaabaf4e57c202e164916e721f420deeebb798))
+
+- Replace password unlock with lock log classification in create_scan
+  ([`9e614f2`](https://github.com/KTA-Endustri-Sistemleri/qr_scanner/commit/9e614f2e44ce85249cc7511f3eb60f7b2585b0a5))
+
+
 ## [1.3.1] - 2026-03-06
 ### 🔒 Security / Database Hardening
 - **Server-Side UI Locking**: Migrated the lock screen boolean tracking from client-side `localStorage` to Frappe's database (`custom_qr_locked` on the `User` DocType) completely neutralizing cache-clearing circumvention.
