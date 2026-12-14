@@ -1,3 +1,7 @@
+# Changelog
+
+<!-- version list -->
+
 ## [1.3.1] - 2026-03-06
 ### 🔒 Security / Database Hardening
 - **Server-Side UI Locking**: Migrated the lock screen boolean tracking from client-side `localStorage` to Frappe's database (`custom_qr_locked` on the `User` DocType) completely neutralizing cache-clearing circumvention.
