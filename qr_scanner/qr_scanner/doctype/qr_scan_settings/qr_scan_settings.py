@@ -14,7 +14,7 @@ class QRScanSettings(Document):
 
 
 def get_cached_settings():
-	"""Ayarları 60sn cache'le (parola hariç)."""
+	"""Ayarları 60sn cache'le."""
 	cache = frappe.cache()
 	data = cache.get_value(CACHE_KEY)
 	if not data:
@@ -27,6 +27,9 @@ def get_cached_settings():
 			"autofocus_back": 1 if doc.get("autofocus_back") else 0,
 			"silence_ms": int(doc.get("silence_ms") or 120),
 			"lock_on_duplicate": 1 if doc.get("lock_on_duplicate") else 0,
+			"consecutive_window_sec": int(
+				doc.get("consecutive_window_sec") if doc.get("consecutive_window_sec") is not None else 60
+			),
 			# YENİ: UI Loading / Cooldown
 			"loading_enabled": 1 if doc.get("loading_enabled") else 0,
 			"ui_cooldown_ms": int(doc.get("ui_cooldown_ms") or 1000),

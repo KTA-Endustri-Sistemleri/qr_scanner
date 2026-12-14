@@ -30,7 +30,7 @@
 
     { "fieldname": "sec_lock", "label": "Lock & Security", "fieldtype": "Section Break" },
 
-    { "fieldname": "lock_on_duplicate", "label": "Lock on Duplicate", "fieldtype": "Check", "default": "1" },
-    { "fieldname": "unlock_password",   "label": "Unlock Password",   "fieldtype": "Password" }
+    { "fieldname": "lock_on_duplicate",      "label": "Lock on Duplicate",             "fieldtype": "Check", "default": "1" },
+    { "fieldname": "consecutive_window_sec", "label": "Consecutive Scan Window (sec)", "fieldtype": "Int",   "default": "60", "description": "Aynı kullanıcının en son taradığı barkodu bu süre içinde tekrar okutması 'Arka Arkaya Okutma' sayılır (0 veya negatif: süre sınırı yok)." }
   ]
 }
