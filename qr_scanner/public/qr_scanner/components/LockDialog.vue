@@ -1,52 +1,53 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed } from "vue";
+import type { DuplicateType, LockInfo } from "../types";
 
 type Props = {
 	show: boolean;
-	desc: string;
-	error: string | null;
-	busy?: boolean;
+	lockInfo?: LockInfo | null;
+	checking?: boolean;
+	checkNote?: string | null;
 };
+
 const props = withDefaults(defineProps<Props>(), {
 	show: false,
-	desc: "Duplicate barcode detected. Enter admin password to continue.",
-	error: null,
-	busy: false,
+	lockInfo: null,
+	checking: false,
+	checkNote: null,
 });
 
-const emit = defineEmits<{ (e: "submit", password: string): void }>();
+const emit = defineEmits<{ (e: "check-status"): void }>();
 
-const inputEl = ref<HTMLInputElement | null>(null);
-const btnEl = ref<HTMLButtonElement | null>(null);
-const formEl = ref<HTMLFormElement | null>(null);
+const duplicateTypeLabel = computed(() => {
+	const t: DuplicateType | undefined = props.lockInfo?.duplicate_type;
+	if (t === "Consecutive") return "Arka Arkaya Okutma";
+	if (t === "Historical") return "Geçmiş Kayıt Tekrarı";
+	if (t === "Legacy") return "Eski Kilit";
+	return null;
+});
 
-function onSubmit(e: Event) {
-	e.preventDefault();
-	const pw = (inputEl.value?.value || "").trim();
-	if (!pw) return;
-	emit("submit", pw);
-	if (inputEl.value) inputEl.value.value = "";
-}
+const duplicateTypeClass = computed(() => {
+	const t: DuplicateType | undefined = props.lockInfo?.duplicate_type;
+	if (t === "Consecutive") return "is-consecutive";
+	if (t === "Historical") return "is-historical";
+	if (t === "Legacy") return "is-legacy";
+	return "";
+});
 
-watch(
-	() => props.show,
-	(v) => {
-		if (v) {
-			setTimeout(() => {
-				if (btnEl.value) {
-					btnEl.value.removeAttribute("disabled");
-					btnEl.value.removeAttribute("aria-busy");
-					(btnEl.value as any).style &&
-						((btnEl.value as any).style.pointerEvents = "auto");
-				}
-				inputEl.value && (inputEl.value.value = "");
-				inputEl.value?.focus();
-			}, 50);
-		}
+function formatDateTime(val?: string | null): string {
+	if (!val) return "—";
+	const match = val.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+	if (match) {
+		const [, year, month, day, hour, minute, second] = match;
+		return `${day}.${month}.${year} ${hour}:${minute}:${second}`;
 	}
-);
-
-defineExpose({ inputEl, formEl, btnEl });
+	const parsed = new Date(val);
+	if (Number.isNaN(parsed.getTime())) return val;
+	const pad = (n: number) => String(n).padStart(2, "0");
+	return `${pad(parsed.getDate())}.${pad(parsed.getMonth() + 1)}.${parsed.getFullYear()} ${pad(
+		parsed.getHours()
+	)}:${pad(parsed.getMinutes())}:${pad(parsed.getSeconds())}`;
+}
 </script>
 
 <template>
@@ -59,55 +60,55 @@ defineExpose({ inputEl, formEl, btnEl });
 		:class="{ show: show }"
 	>
 		<div class="qr-lock-inner">
-			<div id="qrLockTitle" class="qr-lock-title">Access Locked</div>
-			<div id="qrLockDesc" class="qr-lock-desc">{{ desc }}</div>
-			<form
-				id="qrLockForm"
-				ref="formEl"
-				class="qr-lock-form"
-				autocomplete="off"
-				@submit="onSubmit"
-			>
-				<input
-					type="text"
-					tabindex="-1"
-					aria-hidden="true"
-					style="position: absolute; left: -9999px; top: -9999px"
-				/>
-				<input
-					id="qrLockInput"
-					ref="inputEl"
-					class="qr-lock-input"
-					type="password"
-					placeholder="Admin password"
-					name="unlock_pwd"
-					autocomplete="new-password"
-					autocapitalize="off"
-					autocorrect="off"
-					spellcheck="false"
-					inputmode="text"
-				/>
+			<div id="qrLockTitle" class="qr-lock-title">ERİŞİM KİLİTLENDİ</div>
+			<div id="qrLockDesc" class="qr-lock-desc">
+				Mükerrer barkod okutulduğu için tarama durduruldu.
+			</div>
+
+			<div v-if="lockInfo" class="qr-lock-details">
+				<div v-if="duplicateTypeLabel" class="qr-lock-badge-row">
+					<span class="qr-lock-badge" :class="duplicateTypeClass">
+						Tekrar Tipi: {{ duplicateTypeLabel }}
+					</span>
+				</div>
+				<div class="qr-lock-row">
+					<span class="qr-lock-label">Barkod:</span>
+					<span class="qr-lock-value mono">{{ lockInfo.duplicate_qr_code || "—" }}</span>
+				</div>
+				<div class="qr-lock-row">
+					<span class="qr-lock-label">Kilitlenme:</span>
+					<span class="qr-lock-value">{{ formatDateTime(lockInfo.locked_at) }}</span>
+				</div>
+			</div>
+
+			<div class="qr-lock-notice">Kilidin kaldırılması için yetkilinize bildirin.</div>
+
+			<div class="qr-lock-actions">
 				<button
-					id="qrLockBtn"
-					ref="btnEl"
+					id="qrLockCheckBtn"
+					type="button"
 					class="qr-lock-btn"
-					type="submit"
-					:disabled="busy"
-					:aria-busy="busy ? 'true' : 'false'"
+					:disabled="checking"
+					:aria-busy="checking ? 'true' : 'false'"
+					@click="emit('check-status')"
 				>
-					Unlock
+					{{ checking ? "Kontrol Ediliyor..." : "Durumu Kontrol Et" }}
 				</button>
-			</form>
+			</div>
+
 			<div
-				id="qrLockError"
-				class="qr-lock-error"
-				:style="{ display: error ? 'block' : 'none' }"
+				v-if="checkNote"
+				id="qrLockCheckNote"
+				class="qr-lock-note"
+				role="status"
+				aria-live="polite"
 			>
-				{{ error || "Invalid password." }}
+				Son kontrol: {{ checkNote }}
 			</div>
 		</div>
 	</div>
 </template>
+
 <style scoped>
 .qr-lock {
 	position: fixed;
@@ -123,50 +124,114 @@ defineExpose({ inputEl, formEl, btnEl });
 .qr-lock-inner {
 	margin: auto;
 	width: min(560px, 90vw);
-	background: rgba(0, 0, 0, 0.18);
+	background: rgba(0, 0, 0, 0.2);
 	border-radius: 14px;
-	padding: 20px;
+	padding: 24px;
 	box-shadow: 0 12px 40px #000000;
 	backdrop-filter: blur(2px);
 }
 .qr-lock-title {
-	font-size: 1.15rem;
+	font-size: 1.25rem;
 	font-weight: 700;
+	letter-spacing: 0.03em;
 	margin-bottom: 6px;
 }
 .qr-lock-desc {
-	opacity: 0.9;
-	margin-bottom: 14px;
+	opacity: 0.92;
+	margin-bottom: 16px;
 }
-.qr-lock-form {
+.qr-lock-details {
+	background: rgba(0, 0, 0, 0.22);
+	border: 1px solid rgba(255, 255, 255, 0.16);
+	border-radius: 10px;
+	padding: 12px 14px;
+	margin-bottom: 16px;
+}
+.qr-lock-badge-row {
+	margin-bottom: 10px;
+}
+.qr-lock-badge {
+	display: inline-block;
+	padding: 4px 10px;
+	border-radius: 999px;
+	font-size: 0.82rem;
+	font-weight: 700;
+	background: rgba(255, 255, 255, 0.18);
+	color: #fff;
+}
+.qr-lock-badge.is-consecutive {
+	background: #f59e0b;
+	color: #111827;
+}
+.qr-lock-badge.is-historical {
+	background: #7f1d1d;
+	color: #fef2f2;
+	border: 1px solid rgba(255, 255, 255, 0.28);
+}
+.qr-lock-badge.is-legacy {
+	background: rgba(255, 255, 255, 0.22);
+	color: #fff;
+}
+.qr-lock-row {
 	display: flex;
 	gap: 8px;
+	font-size: 0.94rem;
+	line-height: 1.45;
 }
-.qr-lock-input {
+.qr-lock-row + .qr-lock-row {
+	margin-top: 6px;
+}
+.qr-lock-label {
+	min-width: 96px;
+	opacity: 0.82;
+	font-weight: 600;
+}
+.qr-lock-value {
 	flex: 1;
-	padding: 12px 14px;
-	border-radius: 10px;
-	border: none;
-	outline: none;
-	font-size: 1rem;
+	font-weight: 600;
+	word-break: break-all;
+}
+.qr-lock-value.mono {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.qr-lock-notice {
+	font-weight: 600;
+	margin-bottom: 16px;
+}
+.qr-lock-actions {
+	display: flex;
 }
 .qr-lock-btn {
-	padding: 12px 16px;
+	padding: 12px 18px;
 	border-radius: 10px;
 	border: none;
 	cursor: pointer;
-	font-weight: 600;
+	font-weight: 700;
+	background: #ffffff;
+	color: #991b1b;
+	transition: opacity 0.15s ease;
 }
-.qr-lock-error {
-	margin-top: 10px;
-	font-weight: 600;
-	display: block;
+.qr-lock-btn:hover:not(:disabled) {
+	opacity: 0.92;
+}
+.qr-lock-btn:disabled {
+	opacity: 0.68;
+	cursor: not-allowed;
+}
+.qr-lock-note {
+	margin-top: 12px;
+	font-size: 0.9rem;
+	font-weight: 500;
+	opacity: 0.95;
 }
 
-/* Küçük ekran hotfix */
-@media (max-width: 420px) and (max-height: 720px) {
-	.qr-lock-form {
+@media (max-width: 420px) {
+	.qr-lock-row {
 		flex-direction: column;
+		gap: 2px;
+	}
+	.qr-lock-label {
+		min-width: 0;
 	}
 	.qr-lock-btn {
 		width: 100%;

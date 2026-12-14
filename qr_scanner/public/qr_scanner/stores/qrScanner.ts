@@ -5,6 +5,7 @@ import { defineStore } from 'pinia';
 import { reactive } from 'vue';
 import { beep as hwBeep, vibrate as hwVibrate } from '../haptics';
 import { collectClientMeta, ensureBackgroundModel } from '../composables/useDeviceMeta';
+import type { ClientSettings, CreateScanResponse, LockInfo, LockStatusResponse } from '../types';
 
 type Mode = 'none' | 'loading' | 'success' | 'warning';
 
@@ -18,6 +19,7 @@ export const useQrScannerStore = defineStore('qrScanner', () => {
     autofocus_back: 1,
     silence_ms: 120,
     lock_on_duplicate: 1,
+    consecutive_window_sec: 60,
     loading_enabled: 1,
     ui_cooldown_ms: 1000,
   });
@@ -29,18 +31,19 @@ export const useQrScannerStore = defineStore('qrScanner', () => {
     mode: 'none' as Mode,
     successName: null as string | null,
     warnMsg: 'Code must be exactly 33 characters. Please rescan.',
-    lockDesc: 'Duplicate barcode detected. Enter admin password to continue.',
-    lockError: null as string | null,
-    lockBusy: false,
+    lockInfo: null as LockInfo | null,
+    lockCheckBusy: false,
+    lockCheckNote: null as string | null,
   });
 
   // --- Internal ---
   let lastCode = '';
   let lastTime = 0;
   let cooldownEndsAt = 0;
-  let toSuccessTimer: any = null;
-  let successHideTimer: any = null;
-  let unlockWatchdog: any = null;
+  let toSuccessTimer: ReturnType<typeof setTimeout> | null = null;
+  let successHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let lockPollTimer: ReturnType<typeof setInterval> | null = null;
+  let lockCheckInFlight = false;
   let cachedModel: string | null = null;
 
   // --- Helpers ---
@@ -51,6 +54,19 @@ export const useQrScannerStore = defineStore('qrScanner', () => {
   function clearTimers() {
     if (toSuccessTimer) { clearTimeout(toSuccessTimer); toSuccessTimer = null; }
     if (successHideTimer) { clearTimeout(successHideTimer); successHideTimer = null; }
+  }
+  function stopLockPolling() {
+    if (lockPollTimer) { clearInterval(lockPollTimer); lockPollTimer = null; }
+  }
+  function startLockPolling() {
+    if (lockPollTimer) return;
+    lockPollTimer = setInterval(() => {
+      if (state.isLocked) {
+        checkLockStatus(false);
+      } else {
+        stopLockPolling();
+      }
+    }, 5000);
   }
   function abortToIdle() {
     clearTimers();
@@ -95,40 +111,80 @@ export const useQrScannerStore = defineStore('qrScanner', () => {
       }, successMs);
     }, remaining);
   }
+
   // --- Lock ---
-  function engageLock(reason?: 'duplicate' | string) {
+  function engageLock(info?: LockInfo | null, _reason?: 'duplicate' | string) {
     abortToIdle();
     state.isLocked = true;
-    state.lockError = null;
-    state.lockDesc = reason === 'duplicate'
-      ? 'Duplicate detected. Enter admin password to continue.'
-      : 'Enter admin password to continue.';
-    // Removed: localStorage.setItem('qr_lock', ...)
+    state.lockInfo = info ?? null;
+    state.lockCheckNote = null;
+    startLockPolling();
   }
+
   function releaseLock() {
+    stopLockPolling();
     state.isLocked = false;
-    state.lockBusy = false;
-    state.lockError = null;
-    // Removed: localStorage.removeItem('qr_lock')
+    state.lockInfo = null;
+    state.lockCheckBusy = false;
+    state.lockCheckNote = null;
     lastCode = ''; lastTime = 0; state.inFlight = false; state.mode = 'none';
   }
-  function showLockError(msg?: string) { state.lockError = msg || 'Error'; }
+
+  function onRemoteUnlock(data: any) {
+    if (data && data.status === 'unlocked' && state.isLocked) {
+      releaseLock();
+      hBeep(880, 110); hVibrate(40);
+      frappe.show_alert({ message: 'Kilit yönetici tarafından kaldırıldı.', indicator: 'green' });
+    }
+  }
+
+  async function checkLockStatus(manual = false, afterReleaseFocus?: () => void) {
+    if (!state.isLocked) {
+      stopLockPolling();
+      return;
+    }
+    if (manual && state.lockCheckBusy) return;
+    if (!manual && (state.lockCheckBusy || lockCheckInFlight)) return;
+
+    lockCheckInFlight = true;
+    if (manual) state.lockCheckBusy = true;
+
+    try {
+      const r = await frappe.call({ method: 'qr_scanner.api.get_lock_status' });
+      const m = (r?.message || {}) as LockStatusResponse;
+      if (!m.locked) {
+        releaseLock();
+        hBeep(880, 110); hVibrate(40);
+        afterReleaseFocus?.();
+      } else {
+        if (m.lock_info) state.lockInfo = m.lock_info;
+        if (manual) {
+          state.lockCheckNote = 'Kilit hâlâ aktif — yönetici onayı bekleniyor.';
+        }
+      }
+    } catch {
+      if (manual) {
+        state.lockCheckNote = 'Sunucuya ulaşılamadı. Lütfen tekrar deneyin.';
+      }
+    } finally {
+      lockCheckInFlight = false;
+      if (manual) state.lockCheckBusy = false;
+    }
+  }
 
   // --- Public Actions ---
   async function init() {
     // settings
     try {
       const r = await frappe.call({ method: 'qr_scanner.api.get_client_settings' });
-      if (r?.message) {
-        Object.assign(CFG, r.message);
-        // Sunucu bazlı kilit durumu geri yüklemesi
-        if (CFG.server_locked) {
-          engageLock('duplicate');
+      const msg = r?.message as ClientSettings | undefined;
+      if (msg) {
+        Object.assign(CFG, msg);
+        if (msg.server_locked) {
+          engageLock(msg.lock_info ?? null, 'duplicate');
         }
       }
     } catch { }
-
-    // lock restore (removed localStorage based logic)
 
     // device model cache
     try {
@@ -139,13 +195,8 @@ export const useQrScannerStore = defineStore('qrScanner', () => {
 
     // WebSocket / Realtime dinleyicisi (Yönetici uzaktan kilidi açtığında tetiklenir)
     if (frappe.realtime) {
-      frappe.realtime.on('qr_unlock_remote', (data: any) => {
-        if (data && data.status === 'unlocked' && state.isLocked) {
-          releaseLock();
-          hBeep(880, 110); hVibrate(40);
-          frappe.show_alert({ message: 'Lock released remotely by manager.', indicator: 'green' });
-        }
-      });
+      frappe.realtime.off?.('qr_unlock_remote', onRemoteUnlock);
+      frappe.realtime.on?.('qr_unlock_remote', onRemoteUnlock);
     }
   }
 
@@ -178,7 +229,7 @@ export const useQrScannerStore = defineStore('qrScanner', () => {
     });
 
     req.then((r: any) => {
-      const m = r?.message || {};
+      const m = (r?.message || {}) as CreateScanResponse;
       if (m.created) {
         hBeep(900, 110); hVibrate(40);
         scheduleSuccess(m.name, afterIdleFocus);
@@ -187,11 +238,17 @@ export const useQrScannerStore = defineStore('qrScanner', () => {
         hBeep(300, 140); hVibrate(90);
         scheduleWarningAfterCooldown('Code must be exactly 33 characters. Please rescan.', afterIdleFocus);
       } else if (m.reason === 'duplicate') {
-        if (CFG.lock_on_duplicate) engageLock('duplicate');
-        else { frappe.show_alert({ message: 'Duplicate: already scanned.', indicator: 'red' }); abortToIdle(); afterIdleFocus?.(); }
+        const shouldLock = m.locked ?? !!CFG.lock_on_duplicate;
+        if (shouldLock) {
+          engageLock(m.lock_info ?? null, 'duplicate');
+        } else {
+          frappe.show_alert({ message: 'Duplicate: already scanned.', indicator: 'red' });
+          abortToIdle();
+          afterIdleFocus?.();
+        }
         hBeep(220, 160); hVibrate(90);
       } else if (m.reason === 'already_locked') {
-        engageLock('duplicate');
+        engageLock(m.lock_info ?? null, 'duplicate');
         hBeep(220, 160); hVibrate(90);
       } else {
         const serverMsg =
@@ -209,43 +266,18 @@ export const useQrScannerStore = defineStore('qrScanner', () => {
     });
   }
 
-  function unlock(password: string, afterReleaseFocus?: () => void) {
-    if (!password || state.lockBusy) return;
-    state.lockBusy = true;
-
-    if (unlockWatchdog) clearTimeout(unlockWatchdog);
-    unlockWatchdog = setTimeout(() => { state.lockBusy = false; }, 10000);
-
-    const req = frappe.call({ method: 'qr_scanner.api.verify_unlock_password', args: { password } });
-    req.then((r: any) => {
-      const m = r?.message || {};
-      if (m.ok) {
-        releaseLock();
-        afterReleaseFocus?.();
-        hBeep(880, 110); hVibrate(40);
-      } else {
-        showLockError(m.reason === 'not_configured'
-          ? 'Password not configured. Please contact your administrator.'
-          : 'Invalid password.');
-        hBeep(220, 160); hVibrate(90);
-      }
-    },
-      (_err: any) => {
-        showLockError('Server unreachable.');
-        hBeep(220, 160); hVibrate(90);
-      }
-    ).then(() => {
-      state.lockBusy = false;
-      if (unlockWatchdog) { clearTimeout(unlockWatchdog); unlockWatchdog = null; }
-    });
+  function dispose() {
+    clearTimers();
+    stopLockPolling();
+    if (typeof frappe !== 'undefined') {
+      frappe.realtime?.off?.('qr_unlock_remote', onRemoteUnlock);
+    }
   }
-
-  function dispose() { clearTimers(); }
 
   return {
     CFG, state,
     init, dispose,
-    submitCode, unlock,
-    engageLock, releaseLock, showLockError,
+    submitCode,
+    engageLock, releaseLock, checkLockStatus,
   };
 });
