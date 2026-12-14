@@ -4,6 +4,7 @@ from typing import Any
 
 import frappe
 from frappe import _
+from frappe.realtime import get_doctype_room
 from frappe.utils import get_datetime, now_datetime
 
 SCANNER_ROLES = {"QR Scanner User", "QR Scanner Manager", "System Manager"}
@@ -167,12 +168,13 @@ def _create_lock_log(qr_code: str, user: str, client_meta: dict, ip_addr: str | 
 	lock_info = _serialize_lock_info(lock_doc)
 	_publish_realtime_safe(
 		"qr_lock_updated",
-		{"user": user, "status": "locked", "lock_info": lock_info},
+		{"user": user, "status": "locked"},
+		room=get_doctype_room("QR Scan Lock Log"),
 	)
 	return lock_info
 
 
-_LOCK_LOG_FIELDS = [
+_ACTIVE_LOCK_LOG_FIELDS = (
 	"name",
 	"locked_user",
 	"status",
@@ -183,18 +185,29 @@ _LOCK_LOG_FIELDS = [
 	"original_scanned_by",
 	"device_label",
 	"ip_address",
+)
+
+_LOCK_LOG_FIELDS = (
+	*_ACTIVE_LOCK_LOG_FIELDS,
 	"unlocked_by",
 	"unlocked_at",
-]
+)
 
 
-def _publish_realtime_safe(event: str, message: dict, user: str | None = None) -> None:
+def _publish_realtime_safe(
+	event: str,
+	message: dict,
+	user: str | None = None,
+	room: str | None = None,
+) -> None:
 	"""Publish a realtime event safely so transport errors never break committed writes."""
 	try:
+		kwargs: dict[str, Any] = {"event": event, "message": message}
 		if user is not None:
-			frappe.publish_realtime(event=event, message=message, user=user)
-		else:
-			frappe.publish_realtime(event=event, message=message)
+			kwargs["user"] = user
+		if room is not None:
+			kwargs["room"] = room
+		frappe.publish_realtime(**kwargs)
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), f"QR Scanner: realtime publish failed ({event})")
 
@@ -304,22 +317,32 @@ def remote_unlock(target_user: str, lock_name: str | None = None) -> dict:
 			if lock_owner != target_user:
 				return {"ok": False, "msg": _("Lock record does not belong to target user.")}
 
-	open_locks = frappe.get_all(
+	open_locks = frappe.db.get_values(
 		"QR Scan Lock Log",
 		filters={"locked_user": target_user, "status": "Locked"},
-		pluck="name",
+		fieldname="name",
+		order_by="name asc",
+		pluck=True,
+		for_update=True,
 	)
 	if not open_locks:
 		return {"ok": False, "msg": _("No active lock found for this user.")}
 
 	unlock_time = now_datetime()
 	unlocked_by = frappe.session.user
+	unlocked_count = 0
 	for name in open_locks:
-		lock_doc = frappe.get_doc("QR Scan Lock Log", name)
+		lock_doc = frappe.get_doc("QR Scan Lock Log", name, for_update=True)
+		if lock_doc.status != "Locked":
+			continue
 		lock_doc.status = "Unlocked"
 		lock_doc.unlocked_by = unlocked_by
 		lock_doc.unlocked_at = unlock_time
 		lock_doc.save(ignore_permissions=True)
+		unlocked_count += 1
+
+	if not unlocked_count:
+		return {"ok": False, "msg": _("No active lock found for this user.")}
 
 	frappe.db.commit()
 
@@ -331,6 +354,7 @@ def remote_unlock(target_user: str, lock_name: str | None = None) -> dict:
 	_publish_realtime_safe(
 		"qr_lock_updated",
 		{"user": target_user, "status": "unlocked"},
+		room=get_doctype_room("QR Scan Lock Log"),
 	)
 
 	return {"ok": True, "msg": _("Unlock signal sent.")}
@@ -347,7 +371,7 @@ def get_locked_users() -> list[dict]:
 	rows = frappe.get_all(
 		"QR Scan Lock Log",
 		filters={"status": "Locked"},
-		fields=_LOCK_LOG_FIELDS[:10],
+		fields=_ACTIVE_LOCK_LOG_FIELDS,
 		order_by="locked_at desc, creation desc",
 	)
 	return _enrich_user_names(rows, ["locked_user", "original_scanned_by"])

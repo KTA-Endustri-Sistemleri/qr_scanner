@@ -151,16 +151,18 @@ export const useQrScannerStore = defineStore('qrScanner', () => {
 
     try {
       const r = await frappe.call({ method: 'qr_scanner.api.get_lock_status' });
-      const m = (r?.message || {}) as LockStatusResponse;
-      if (!m.locked) {
+      const m = (r?.message || {}) as Partial<LockStatusResponse>;
+      if (m.locked === false) {
         releaseLock();
         hBeep(880, 110); hVibrate(40);
         afterReleaseFocus?.();
-      } else {
+      } else if (m.locked === true) {
         if (m.lock_info) state.lockInfo = m.lock_info;
         if (manual) {
           state.lockCheckNote = 'Kilit hâlâ aktif — yönetici onayı bekleniyor.';
         }
+      } else if (manual) {
+        state.lockCheckNote = 'Sunucudan geçersiz yanıt alındı. Lütfen tekrar deneyin.';
       }
     } catch {
       if (manual) {
